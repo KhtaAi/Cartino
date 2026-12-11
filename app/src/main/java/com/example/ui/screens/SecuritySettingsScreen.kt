@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Security
@@ -129,6 +130,7 @@ fun SecuritySettingsScreen(
     val isClipboardAutoClearEnabled by viewModel.clipboardAutoClearEnabled.collectAsState()
     val clipboardAutoClearSeconds by viewModel.clipboardAutoClearSeconds.collectAsState()
     val isTotpEnabled by viewModel.isTotpEnabled.collectAsState()
+    val isTaskRemindersEnabled by viewModel.taskRemindersEnabled.collectAsState()
     val appThemeMode by viewModel.appThemeMode.collectAsState()
     val appAccentPalette by viewModel.appAccentPalette.collectAsState()
     val masterPassword by viewModel.masterEncryptionPassword.collectAsState()
@@ -856,6 +858,49 @@ fun SecuritySettingsScreen(
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.fillMaxWidth(),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
+
+            // Item 6: Task Due Reminders Toggle
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_task_reminders_row"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.NotificationsActive,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("یادآور وظایف", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(
+                            text = "اعلان زمان سررسید برای وظایف ساعت‌دار",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Switch(
+                    checked = isTaskRemindersEnabled,
+                    onCheckedChange = { viewModel.setTaskRemindersEnabled(it) },
+                    modifier = Modifier.testTag("settings_task_reminders_switch")
+                )
             }
         }
 

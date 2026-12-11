@@ -2,9 +2,15 @@ package com.example.util
 
 import java.util.Calendar
 import java.util.GregorianCalendar
+import java.util.Locale
+import java.util.TimeZone
 
-data class JalaliDate(val year: Int, val month: Int, val day: Int) {
-    override fun toString(): String = String.format("%04d/%02d/%02d", year, month, day)
+data class JalaliDate(val year: Int, val month: Int, val day: Int) : Comparable<JalaliDate> {
+    override fun toString(): String = String.format(Locale.US, "%04d/%02d/%02d", year, month, day)
+
+    override fun compareTo(other: JalaliDate): Int {
+        return compareValuesBy(this, other, { it.year }, { it.month }, { it.day })
+    }
 }
 
 object JalaliCalendarHelper {
@@ -124,11 +130,65 @@ object JalaliCalendarHelper {
         val (gY1, gM1, gD1) = jalaliToGregorian(jy, jm, 1)
         val (gY2, gM2, gD2) = jalaliToGregorian(nextJy, nextJm, 1)
 
-        val cal1 = GregorianCalendar(gY1, gM1 - 1, gD1)
-        val cal2 = GregorianCalendar(gY2, gM2 - 1, gD2)
+        val utc = TimeZone.getTimeZone("UTC")
+        val cal1 = GregorianCalendar(utc).apply {
+            clear()
+            set(gY1, gM1 - 1, gD1, 0, 0, 0)
+        }
+        val cal2 = GregorianCalendar(utc).apply {
+            clear()
+            set(gY2, gM2 - 1, gD2, 0, 0, 0)
+        }
 
         val diffInMillis = cal2.timeInMillis - cal1.timeInMillis
-        return (diffInMillis / (1000 * 60 * 60 * 24)).toInt()
+        return (diffInMillis / (1000L * 60L * 60L * 24L)).toInt()
+    }
+
+    fun isJalaliLeapYear(jy: Int): Boolean {
+        return jalaliMonthLength(jy, 12) == 30
+    }
+
+    fun parseJalaliDate(dateStr: String): JalaliDate? {
+        if (dateStr.isBlank()) return null
+        val normalized = normalizeJalaliDate(dateStr) ?: return null
+        if (normalized.isEmpty()) return null
+        val parts = normalized.split("/")
+        if (parts.size != 3) return null
+        val y = parts[0].toIntOrNull() ?: return null
+        val m = parts[1].toIntOrNull() ?: return null
+        val d = parts[2].toIntOrNull() ?: return null
+        return JalaliDate(y, m, d)
+    }
+
+    fun addDaysToJalaliDate(date: JalaliDate, days: Int): JalaliDate {
+        val (gY, gM, gD) = jalaliToGregorian(date.year, date.month, date.day)
+        val cal = GregorianCalendar(TimeZone.getTimeZone("UTC")).apply {
+            clear()
+            set(gY, gM - 1, gD, 0, 0, 0)
+            add(Calendar.DAY_OF_MONTH, days)
+        }
+        return gregorianToJalali(
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_MONTH)
+        )
+    }
+
+    fun jalaliToEpochMillis(
+        jy: Int,
+        jm: Int,
+        jd: Int,
+        hour: Int = 0,
+        minute: Int = 0,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Long {
+        val (gY, gM, gD) = jalaliToGregorian(jy, jm, jd)
+        val cal = GregorianCalendar(timeZone).apply {
+            clear()
+            set(gY, gM - 1, gD, hour, minute, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        return cal.timeInMillis
     }
 
     fun dayOfWeekOfFirstOfJalaliMonth(jy: Int, jm: Int): Int {
@@ -181,5 +241,27 @@ object JalaliCalendarHelper {
     fun getCardExpiryStatus(expiryYearStr: String, expiryMonthStr: String): Int? {
         val diffMonths = monthsUntilCardExpiry(expiryYearStr, expiryMonthStr) ?: return null
         return if (diffMonths in 0..2) diffMonths else null
+    }
+
+    /**
+     * Validates and normalizes a Jalali date string into canonical `yyyy/MM/dd` (Latin digits).
+     * Returns empty string if [dateStr] is blank, or null if invalid.
+     */
+    fun normalizeJalaliDate(dateStr: String): String? {
+        if (dateStr.isBlank()) return ""
+        val cleanDate = TextPreprocessor.convertPersianArabicDigitsToEnglish(dateStr).trim()
+        val match = Regex("^(\\d{4})/(\\d{1,2})/(\\d{1,2})$").matchEntire(cleanDate) ?: return null
+        val year = match.groupValues[1].toIntOrNull() ?: return null
+        val month = match.groupValues[2].toIntOrNull() ?: return null
+        val day = match.groupValues[3].toIntOrNull() ?: return null
+        if (year !in 1000..3000) return null
+        if (month !in 1..12) return null
+        val maxDay = jalaliMonthLength(year, month)
+        if (day !in 1..maxDay) return null
+        return String.format(Locale.US, "%04d/%02d/%02d", year, month, day)
+    }
+
+    fun isValidJalaliDate(dateStr: String): Boolean {
+        return dateStr.isNotBlank() && normalizeJalaliDate(dateStr) != null
     }
 }

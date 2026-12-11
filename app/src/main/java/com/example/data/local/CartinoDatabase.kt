@@ -15,6 +15,8 @@ import com.example.data.model.GeneratedPasswordHistory
 import com.example.data.model.IdentityDocument
 import com.example.data.model.PasswordEntry
 import com.example.data.model.PasswordGroup
+import com.example.data.model.TaskItem
+import com.example.data.model.TaskList
 import com.example.data.model.VaultFile
 import com.example.data.model.VaultGroup
 
@@ -79,6 +81,17 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
     }
 }
 
+val MIGRATION_9_10 = object : Migration(9, 10) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `task_lists` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `sortOrder` INTEGER NOT NULL DEFAULT 0, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `tasks` (`id` TEXT NOT NULL, `listId` TEXT NOT NULL, `parentTaskId` TEXT, `title` TEXT NOT NULL, `details` TEXT NOT NULL DEFAULT '', `dueDateJalali` TEXT NOT NULL DEFAULT '', `dueTimeMinutes` INTEGER, `completedAt` INTEGER, `sortOrder` INTEGER NOT NULL DEFAULT 0, `recurrenceType` INTEGER NOT NULL DEFAULT 0, `recurrenceInterval` INTEGER NOT NULL DEFAULT 1, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+        )
+    }
+}
+
 @Database(
     entities = [
         BankCard::class,
@@ -88,9 +101,11 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
         PasswordEntry::class,
         GeneratedPasswordHistory::class,
         VaultGroup::class,
-        VaultFile::class
+        VaultFile::class,
+        TaskList::class,
+        TaskItem::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 @TypeConverters(DocumentTypeConverter::class)
@@ -99,6 +114,7 @@ abstract class CartinoDatabase : RoomDatabase() {
     abstract fun identityDocumentDao(): IdentityDocumentDao
     abstract fun passwordDao(): PasswordDao
     abstract fun vaultDao(): VaultDao
+    abstract fun taskDao(): TaskDao
 
     companion object {
         @Volatile
@@ -111,7 +127,15 @@ abstract class CartinoDatabase : RoomDatabase() {
                     CartinoDatabase::class.java,
                     "cartino_secure_db"
                 )
-                .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
+                .addMigrations(
+                    MIGRATION_3_4,
+                    MIGRATION_4_5,
+                    MIGRATION_5_6,
+                    MIGRATION_6_7,
+                    MIGRATION_7_8,
+                    MIGRATION_8_9,
+                    MIGRATION_9_10
+                )
                 .build()
                 INSTANCE = instance
                 instance

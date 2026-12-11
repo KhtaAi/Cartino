@@ -19,14 +19,17 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CreditCard
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.TaskAlt
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -64,6 +67,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -72,8 +76,10 @@ import com.example.ui.components.AddEditCardDialog
 import com.example.ui.screens.CameraOcrScreen
 import com.example.ui.screens.CardsScreen
 import com.example.ui.screens.DocumentsScreen
+import com.example.ui.screens.FeaturesHubScreen
 import com.example.ui.screens.PasswordsScreen
 import com.example.ui.screens.SecuritySettingsScreen
+import com.example.ui.screens.TasksScreen
 import com.example.ui.screens.VaultScreen
 import com.example.ui.theme.EmeraldStatus
 import com.example.ui.theme.GoldPrimary
@@ -84,6 +90,8 @@ import com.example.util.ExpiringItem
 import com.example.util.ExpiryCheckWorker
 import com.example.util.ExpiryNotificationManager
 import com.example.util.ExpiryReminderManager
+import com.example.util.TaskNotificationManager
+import com.example.util.TaskReminderManager
 import com.example.ui.components.JalaliDatePickerDialog
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -97,23 +105,33 @@ import androidx.activity.ComponentActivity
 
 enum class CartinoTab(val titleFa: String) {
     CARDS("کارت‌ها"),
-    DOCUMENTS("مدارک"),
-    VAULT("صندوق"),
+    TASKS("وظایف"),
+    FEATURES("امکانات"),
     PASSWORDS("پسوردها"),
     SETTINGS("تنظیمات")
+}
+
+enum class FeaturesSubScreen(val titleFa: String) {
+    HUB("امکانات"),
+    DOCUMENTS("مدارک"),
+    VAULT("صندوق")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(
-    viewModel: CartinoViewModel
+    viewModel: CartinoViewModel,
+    openTasksTabRequest: Boolean = false,
+    onTasksTabRequestHandled: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var currentTab by remember { mutableStateOf(CartinoTab.CARDS) }
+    var currentFeatureScreen by remember { mutableStateOf(FeaturesSubScreen.HUB) }
 
     val cards by viewModel.allCards.collectAsState()
     val documents by viewModel.allDocuments.collectAsState()
     val documentGroups by viewModel.allDocumentGroups.collectAsState()
+    val vaultFiles by viewModel.allVaultFiles.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val scannedCardData by viewModel.scannedCardData.collectAsState()
     val isBiometricEnabled by viewModel.isBiometricEnabled.collectAsState()
@@ -159,6 +177,14 @@ fun MainScreen(
         }
     }
 
+    // Register daily task catch-up worker & execute immediate task reminder catch-up when unlocked
+    LaunchedEffect(isUnlocked) {
+        if (isUnlocked) {
+            TaskReminderManager.ensureCatchupPeriodicWork(context)
+            viewModel.triggerTaskRemindersCatchupAndReschedule()
+        }
+    }
+
     // Handle Intent when app is opened via notification click
     LaunchedEffect(isUnlocked, cards, documents) {
         if (isUnlocked) {
@@ -182,6 +208,24 @@ fun MainScreen(
                 // Consume intent extras immediately
                 intent.removeExtra("from_expiry_notification")
                 intent.removeExtra("notification_item_ids")
+            }
+        }
+    }
+
+    // Handle Task Due Notification deep-link -> open Tasks tab after unlock
+    LaunchedEffect(isUnlocked, openTasksTabRequest) {
+        if (isUnlocked) {
+            val activity = context.findActivity()
+            val intent = activity?.intent
+            val hasTaskNotifExtra = intent?.getBooleanExtra(
+                TaskNotificationManager.EXTRA_FROM_TASK_NOTIFICATION,
+                false
+            ) == true
+            if (openTasksTabRequest || hasTaskNotifExtra) {
+                currentTab = CartinoTab.TASKS
+                intent?.removeExtra(TaskNotificationManager.EXTRA_FROM_TASK_NOTIFICATION)
+                intent?.removeExtra(TaskNotificationManager.EXTRA_TASK_ID)
+                onTasksTabRequestHandled()
             }
         }
     }
@@ -319,7 +363,66 @@ fun MainScreen(
                 onBackClick = { isScanningCard = false }
             )
         } else {
+            LaunchedEffect(currentTab) {
+                if (currentTab != CartinoTab.FEATURES) {
+                    currentFeatureScreen = FeaturesSubScreen.HUB
+                }
+            }
+
+            BackHandler(
+                enabled = currentTab == CartinoTab.FEATURES &&
+                    currentFeatureScreen != FeaturesSubScreen.HUB
+            ) {
+                currentFeatureScreen = FeaturesSubScreen.HUB
+            }
+
             Scaffold(
+                topBar = {
+                    if (currentTab == CartinoTab.FEATURES) {
+                        TopAppBar(
+                            title = {
+                                Text(
+                                    text = currentFeatureScreen.titleFa,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.testTag("features_top_bar_title")
+                                )
+                            },
+                            navigationIcon = {
+                                if (currentFeatureScreen != FeaturesSubScreen.HUB) {
+                                    IconButton(
+                                        onClick = { currentFeatureScreen = FeaturesSubScreen.HUB },
+                                        modifier = Modifier.testTag("features_back_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                            contentDescription = "بازگشت"
+                                        )
+                                    }
+                                }
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                titleContentColor = MaterialTheme.colorScheme.onSurface,
+                                navigationIconContentColor = MaterialTheme.colorScheme.onSurface
+                            )
+                        )
+                    } else if (currentTab == CartinoTab.TASKS) {
+                        TopAppBar(
+                            title = {
+                                Text(
+                                    text = CartinoTab.TASKS.titleFa,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.testTag("tasks_top_bar_title")
+                                )
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                titleContentColor = MaterialTheme.colorScheme.onSurface,
+                                navigationIconContentColor = MaterialTheme.colorScheme.onSurface
+                            )
+                        )
+                    }
+                },
                 bottomBar = {
                     NavigationBar(
                         containerColor = com.example.ui.theme.KeePassGreenBottomNav,
@@ -338,37 +441,45 @@ fun MainScreen(
                         NavigationBarItem(
                             selected = currentTab == CartinoTab.CARDS,
                             onClick = { currentTab = CartinoTab.CARDS },
-                            icon = { Icon(Icons.Default.CreditCard, contentDescription = "Cards") },
+                            icon = { Icon(Icons.Default.CreditCard, contentDescription = "کارت‌ها") },
                             label = { Text("کارت‌ها") },
-                            colors = navItemColors
+                            colors = navItemColors,
+                            modifier = Modifier.testTag("nav_tab_cards")
                         )
                         NavigationBarItem(
-                            selected = currentTab == CartinoTab.DOCUMENTS,
-                            onClick = { currentTab = CartinoTab.DOCUMENTS },
-                            icon = { Icon(Icons.Default.Description, contentDescription = "Documents") },
-                            label = { Text("مدارک") },
-                            colors = navItemColors
+                            selected = currentTab == CartinoTab.TASKS,
+                            onClick = { currentTab = CartinoTab.TASKS },
+                            icon = { Icon(Icons.Default.TaskAlt, contentDescription = "وظایف") },
+                            label = { Text("وظایف") },
+                            colors = navItemColors,
+                            modifier = Modifier.testTag("nav_tab_tasks")
                         )
                         NavigationBarItem(
-                            selected = currentTab == CartinoTab.VAULT,
-                            onClick = { currentTab = CartinoTab.VAULT },
-                            icon = { Icon(Icons.Default.Inventory2, contentDescription = "Vault") },
-                            label = { Text("صندوق") },
-                            colors = navItemColors
+                            selected = currentTab == CartinoTab.FEATURES,
+                            onClick = {
+                                currentTab = CartinoTab.FEATURES
+                                currentFeatureScreen = FeaturesSubScreen.HUB
+                            },
+                            icon = { Icon(Icons.Default.Apps, contentDescription = "امکانات") },
+                            label = { Text("امکانات") },
+                            colors = navItemColors,
+                            modifier = Modifier.testTag("nav_tab_features")
                         )
                         NavigationBarItem(
                             selected = currentTab == CartinoTab.PASSWORDS,
                             onClick = { currentTab = CartinoTab.PASSWORDS },
-                            icon = { Icon(Icons.Default.VpnKey, contentDescription = "Passwords") },
+                            icon = { Icon(Icons.Default.VpnKey, contentDescription = "پسوردها") },
                             label = { Text("پسوردها") },
-                            colors = navItemColors
+                            colors = navItemColors,
+                            modifier = Modifier.testTag("nav_tab_passwords")
                         )
                         NavigationBarItem(
                             selected = currentTab == CartinoTab.SETTINGS,
                             onClick = { currentTab = CartinoTab.SETTINGS },
-                            icon = { Icon(Icons.Default.Security, contentDescription = "Settings") },
+                            icon = { Icon(Icons.Default.Security, contentDescription = "تنظیمات") },
                             label = { Text("تنظیمات") },
-                            colors = navItemColors
+                            colors = navItemColors,
+                            modifier = Modifier.testTag("nav_tab_settings")
                         )
                     }
                 }
@@ -377,6 +488,7 @@ fun MainScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding)
                 ) {
                     when (currentTab) {
                         CartinoTab.CARDS -> CardsScreen(
@@ -388,21 +500,34 @@ fun MainScreen(
                             onSaveCard = { viewModel.addOrUpdateCard(it) },
                             onNavigateToScan = { isScanningCard = true }
                         )
-                        CartinoTab.DOCUMENTS -> DocumentsScreen(
-                            documents = documents,
-                            groups = documentGroups,
-                            searchQuery = searchQuery,
-                            onSearchQueryChange = { viewModel.updateSearchQuery(it) },
-                            onDeleteDocument = { viewModel.deleteDocument(it) },
-                            onSaveDocument = { viewModel.addOrUpdateDocument(it) },
-                            onAddOrUpdateGroup = { viewModel.addOrUpdateDocumentGroup(it) },
-                            onDeleteGroupCascade = { group, onSuccess, onError ->
-                                viewModel.deleteDocumentGroupCascade(group, onSuccess, onError)
-                            }
-                        )
-                        CartinoTab.VAULT -> VaultScreen(
+                        CartinoTab.TASKS -> TasksScreen(
                             viewModel = viewModel
                         )
+                        CartinoTab.FEATURES -> {
+                            when (currentFeatureScreen) {
+                                FeaturesSubScreen.HUB -> FeaturesHubScreen(
+                                    documentsCount = documents.size,
+                                    vaultFilesCount = vaultFiles.size,
+                                    onOpenDocuments = { currentFeatureScreen = FeaturesSubScreen.DOCUMENTS },
+                                    onOpenVault = { currentFeatureScreen = FeaturesSubScreen.VAULT }
+                                )
+                                FeaturesSubScreen.DOCUMENTS -> DocumentsScreen(
+                                    documents = documents,
+                                    groups = documentGroups,
+                                    searchQuery = searchQuery,
+                                    onSearchQueryChange = { viewModel.updateSearchQuery(it) },
+                                    onDeleteDocument = { viewModel.deleteDocument(it) },
+                                    onSaveDocument = { viewModel.addOrUpdateDocument(it) },
+                                    onAddOrUpdateGroup = { viewModel.addOrUpdateDocumentGroup(it) },
+                                    onDeleteGroupCascade = { group, onSuccess, onError ->
+                                        viewModel.deleteDocumentGroupCascade(group, onSuccess, onError)
+                                    }
+                                )
+                                FeaturesSubScreen.VAULT -> VaultScreen(
+                                    viewModel = viewModel
+                                )
+                            }
+                        }
                         CartinoTab.PASSWORDS -> PasswordsScreen(
                             viewModel = viewModel
                         )

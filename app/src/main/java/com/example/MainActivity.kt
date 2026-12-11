@@ -1,36 +1,62 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
+import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.fragment.app.FragmentActivity
-import androidx.activity.compose.setContent
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.CartinoViewModel
 import com.example.ui.MainScreen
 import com.example.ui.theme.CartinoTheme
+import com.example.util.TaskNotificationManager
 
 class MainActivity : FragmentActivity() {
+
+    private val openTasksTabTrigger = mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        consumeTaskNotificationIntent(intent)
         setContent {
             val viewModel: CartinoViewModel = viewModel()
             val themeMode by viewModel.appThemeMode.collectAsState()
             val accentPalette by viewModel.appAccentPalette.collectAsState()
+            val shouldOpenTasksTab by openTasksTabTrigger
 
             CartinoTheme(
                 themeMode = themeMode,
                 accentPalette = accentPalette
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    MainScreen(viewModel = viewModel)
+                    MainScreen(
+                        viewModel = viewModel,
+                        openTasksTabRequest = shouldOpenTasksTab,
+                        onTasksTabRequestHandled = { openTasksTabTrigger.value = false }
+                    )
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeTaskNotificationIntent(intent)
+    }
+
+    private fun consumeTaskNotificationIntent(targetIntent: Intent?) {
+        if (targetIntent?.getBooleanExtra(TaskNotificationManager.EXTRA_FROM_TASK_NOTIFICATION, false) == true) {
+            openTasksTabTrigger.value = true
+            targetIntent.removeExtra(TaskNotificationManager.EXTRA_FROM_TASK_NOTIFICATION)
+            targetIntent.removeExtra(TaskNotificationManager.EXTRA_TASK_ID)
         }
     }
 }

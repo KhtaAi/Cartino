@@ -17,15 +17,20 @@ import com.example.data.model.IdentityDocument
 import com.example.data.model.PasswordGroup
 import com.example.data.model.PasswordEntry
 import com.example.data.model.GeneratedPasswordHistory
+import com.example.data.model.TaskItem
+import com.example.data.model.TaskList
 import com.example.data.model.VaultFile
 import com.example.data.model.VaultGroup
 import com.example.util.ArchiveResult
 import com.example.util.BackupSyncManager
 import com.example.util.ExportResult
 import com.example.util.IranianBankHelper
+import com.example.util.JalaliCalendarHelper
 import com.example.util.OrphanCleanupResult
 import com.example.util.ParsedCardData
 import com.example.util.SyncLogger
+import com.example.util.TaskRecurrenceManager
+import com.example.util.TaskReminderManager
 import com.example.util.TotpManager
 import com.example.util.DomainUtils
 import com.example.util.VaultArchiveGroupMetadata
@@ -53,6 +58,8 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 import androidx.room.withTransaction
@@ -131,6 +138,8 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
     private val docDao = db.identityDocumentDao()
     private val passwordDao = db.passwordDao()
     private val vaultDao = db.vaultDao()
+    private val taskDao = db.taskDao()
+    private val taskMutationMutex = Mutex()
 
     private val plainPrefs = application.getSharedPreferences("cartino_prefs", android.content.Context.MODE_PRIVATE)
 
@@ -272,6 +281,36 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
 
     val allVaultFiles: StateFlow<List<VaultFile>> = vaultDao.getAllFiles()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val allTaskLists: StateFlow<List<TaskList>> = taskDao.getAllTaskLists()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val allTasks: StateFlow<List<TaskItem>> = combine(
+        taskDao.getAllTaskLists(),
+        taskDao.getAllTasks()
+    ) { lists, tasks ->
+        if (lists.isEmpty()) {
+            tasks
+        } else {
+            val validListIds = lists.map { it.id }.toSet()
+            val validTaskIds = tasks.map { it.id }.toSet()
+            val fallbackListId = lists.firstOrNull { it.name == TaskList.DEFAULT_NAME }?.id
+                ?: lists.first().id
+            tasks.map { task ->
+                val resolvedListId = if (task.listId in validListIds) task.listId else fallbackListId
+                val resolvedParentId = if (task.parentTaskId != null && task.parentTaskId !in validTaskIds) {
+                    null
+                } else {
+                    task.parentTaskId
+                }
+                if (resolvedListId != task.listId || resolvedParentId != task.parentTaskId) {
+                    task.copy(listId = resolvedListId, parentTaskId = resolvedParentId)
+                } else {
+                    task
+                }
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _vaultBackupTrigger = MutableStateFlow(System.currentTimeMillis())
 
@@ -490,6 +529,15 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                ensureDefaultTaskListInternal()
+                runTaskRemindersCatchupAndRescheduleInternal()
+            } catch (e: Throwable) {
+                SyncLogger.log("TASKS", "خطا در آماده‌سازی اولیه وظایف: ${e.message}")
+            }
+        }
     }
 
     private fun performFieldEncryptionMigrationIfNeeded() {
@@ -565,6 +613,75 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         plainPrefs.getInt("clipboard_auto_clear_seconds", 15)
     )
     val clipboardAutoClearSeconds: StateFlow<Int> = _clipboardAutoClearSeconds.asStateFlow()
+
+    private val _tasksSortMode = MutableStateFlow(
+        plainPrefs.getString("tasks_sort_mode", "MANUAL") ?: "MANUAL"
+    )
+    val tasksSortMode: StateFlow<String> = _tasksSortMode.asStateFlow()
+
+    fun setTasksSortMode(mode: String) {
+        val sanitized = if (mode == "DUE_DATE") "DUE_DATE" else "MANUAL"
+        _tasksSortMode.value = sanitized
+        plainPrefs.edit().putString("tasks_sort_mode", sanitized).apply()
+    }
+
+    private val _taskRemindersEnabled = MutableStateFlow(
+        TaskReminderManager.isRemindersEnabled(application)
+    )
+    val taskRemindersEnabled: StateFlow<Boolean> = _taskRemindersEnabled.asStateFlow()
+
+    internal suspend fun setTaskRemindersEnabledInternal(enabled: Boolean) {
+        _taskRemindersEnabled.value = enabled
+        val app = getApplication<Application>()
+        TaskReminderManager.setRemindersEnabled(app, enabled)
+        if (!enabled) {
+            val allTaskIds = taskMutationMutex.withLock { taskDao.getAllTasksList().map { it.id } }
+            TaskReminderManager.cancelAllTaskReminders(app, allTaskIds)
+        } else {
+            runTaskRemindersCatchupAndRescheduleInternal()
+        }
+    }
+
+    fun setTaskRemindersEnabled(enabled: Boolean) {
+        _taskRemindersEnabled.value = enabled
+        val app = getApplication<Application>()
+        TaskReminderManager.setRemindersEnabled(app, enabled)
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                setTaskRemindersEnabledInternal(enabled)
+            } catch (e: Throwable) {
+                SyncLogger.log("TASK_REMINDER", "خطا در تغییر وضعیت یادآور وظایف: ${e.message}")
+            }
+        }
+    }
+
+    internal suspend fun runTaskRemindersCatchupAndRescheduleInternal(
+        nowMillis: Long = System.currentTimeMillis()
+    ): Int = taskMutationMutex.withLock {
+        val app = getApplication<Application>()
+        val tasks = taskDao.getAllTasksList()
+        if (!TaskReminderManager.isRemindersEnabled(app)) {
+            TaskReminderManager.cancelAllTaskReminders(app, tasks.map { it.id })
+            return@withLock 0
+        }
+        val listsById = taskDao.getAllTaskListsList().associate { it.id to it.name }
+        TaskReminderManager.runCatchupAndReschedule(
+            context = app,
+            tasks = tasks,
+            listNamesById = listsById,
+            nowMillis = nowMillis
+        )
+    }
+
+    fun triggerTaskRemindersCatchupAndReschedule() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                runTaskRemindersCatchupAndRescheduleInternal()
+            } catch (e: Throwable) {
+                SyncLogger.log("TASK_REMINDER", "خطا در جبران یادآور وظایف: ${e.message}")
+            }
+        }
+    }
 
     fun setAppThemeMode(mode: String) {
         _appThemeMode.value = mode
@@ -2552,9 +2669,15 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
                 val passwordsCount = result.passwordsCount
                 val newDocGroupsCount = result.newDocGroupsCount
                 val reusedDocGroupsCount = result.reusedDocGroupsCount
+                val taskSuffix = formatTaskRestoreSuffix(result)
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        runTaskRemindersCatchupAndRescheduleInternal()
+                    }
+                }
                 _totpSecret.value = safeGetEncryptedString("totp_secret", "")
                 _isTotpEnabled.value = (safeGetEncryptedString("totp_enabled", "false") == "true")
-                _syncState.value = SyncUiState.Success("بازیابی اطلاعات با موفقیت انجام شد ($cardsCount کارت، $docsCount مدرک، $newDocGroupsCount گروه مدرک جدید، $reusedDocGroupsCount گروه مدرک تطبیق‌یافته، $passwordsCount پسورد)")
+                _syncState.value = SyncUiState.Success("بازیابی اطلاعات با موفقیت انجام شد ($cardsCount کارت، $docsCount مدرک، $newDocGroupsCount گروه مدرک جدید، $reusedDocGroupsCount گروه مدرک تطبیق‌یافته، $passwordsCount پسورد$taskSuffix)")
                 onSuccess()
             }.onFailure { err ->
                 val msg = err.localizedMessage ?: "کلمه عبور اشتباه است یا فایل انتخاب‌شده معتبر نیست"
@@ -2616,9 +2739,15 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
                 val passwordsCount = result.passwordsCount
                 val newDocGroupsCount = result.newDocGroupsCount
                 val reusedDocGroupsCount = result.reusedDocGroupsCount
+                val taskSuffix = formatTaskRestoreSuffix(result)
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        runTaskRemindersCatchupAndRescheduleInternal()
+                    }
+                }
                 _totpSecret.value = safeGetEncryptedString("totp_secret", "")
                 _isTotpEnabled.value = (safeGetEncryptedString("totp_enabled", "false") == "true")
-                _syncState.value = SyncUiState.Success("بازیابی از سرور WebDAV با موفقیت انجام شد ($cardsCount کارت، $docsCount مدرک، $newDocGroupsCount گروه مدرک جدید، $reusedDocGroupsCount گروه مدرک تطبیق‌یافته، $passwordsCount پسورد)")
+                _syncState.value = SyncUiState.Success("بازیابی از سرور WebDAV با موفقیت انجام شد ($cardsCount کارت، $docsCount مدرک، $newDocGroupsCount گروه مدرک جدید، $reusedDocGroupsCount گروه مدرک تطبیق‌یافته، $passwordsCount پسورد$taskSuffix)")
             }.onFailure { err ->
                 _syncState.value = SyncUiState.Error(err.localizedMessage ?: "خطا در دریافت فایل از WebDAV")
             }
@@ -2861,6 +2990,11 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
 
             _totpSecret.value = safeGetEncryptedString("totp_secret", "")
             _isTotpEnabled.value = (safeGetEncryptedString("totp_enabled", "false") == "true")
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    runTaskRemindersCatchupAndRescheduleInternal()
+                }
+            }
 
             val passwordChars = effectivePassword.toCharArray()
             var tempFile: File? = null
@@ -2979,6 +3113,705 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
 
     fun resetSyncState() {
         _syncState.value = SyncUiState.Idle
+    }
+
+    private fun formatTaskRestoreSuffix(result: com.example.util.BackupRestoreResult): String {
+        return if (result.newTaskListsCount > 0 ||
+            result.restoredTasksCount > 0 ||
+            result.skippedTasksCount > 0
+        ) {
+            val listsCount = result.newTaskListsCount + result.reusedTaskListsCount
+            "، $listsCount لیست وظیفه، ${result.restoredTasksCount} وظیفه"
+        } else {
+            ""
+        }
+    }
+
+    // ==========================================
+    // Tasks & TaskLists Operations
+    // ==========================================
+
+    internal suspend fun ensureDefaultTaskListInternal(): TaskList = taskMutationMutex.withLock {
+        taskDao.ensureDefaultTaskList(TaskList.DEFAULT_NAME)
+    }
+
+    internal suspend fun addOrUpdateTaskListInternal(taskList: TaskList): TaskList = taskMutationMutex.withLock {
+        val trimmedName = taskList.name.trim()
+        require(trimmedName.isNotEmpty()) { "نام لیست وظایف نمی‌تواند خالی باشد" }
+
+        val existing = taskDao.getTaskListById(taskList.id)
+        val saved = if (existing == null) {
+            val existingLists = taskDao.getAllTaskListsList()
+            val nextSortOrder = (existingLists.maxOfOrNull { it.sortOrder } ?: -1) + 1
+            taskList.copy(
+                name = trimmedName,
+                sortOrder = nextSortOrder
+            )
+        } else {
+            existing.copy(name = trimmedName)
+        }
+        taskDao.insertTaskList(saved)
+        saved
+    }
+
+    fun addOrUpdateTaskList(
+        taskList: TaskList,
+        onSuccess: (TaskList) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val saved = addOrUpdateTaskListInternal(taskList)
+                withContext(Dispatchers.Main) { onSuccess(saved) }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در ذخیره لیست وظایف"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    fun renameTaskList(
+        listId: String,
+        newName: String,
+        onSuccess: (TaskList) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val existing = taskMutationMutex.withLock { taskDao.getTaskListById(listId) }
+                    ?: throw IllegalArgumentException("لیست مورد نظر یافت نشد")
+                val saved = addOrUpdateTaskListInternal(existing.copy(name = newName))
+                withContext(Dispatchers.Main) { onSuccess(saved) }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در تغییر نام لیست"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    internal suspend fun reorderTaskListsInternal(orderedListIds: List<String>) = taskMutationMutex.withLock {
+        taskDao.reorderTaskLists(orderedListIds)
+    }
+
+    fun reorderTaskLists(
+        orderedListIds: List<String>,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                reorderTaskListsInternal(orderedListIds)
+                withContext(Dispatchers.Main) { onSuccess() }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در مرتب‌سازی لیست‌ها"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    internal suspend fun deleteTaskListCascadeInternal(listId: String): Boolean = taskMutationMutex.withLock {
+        val listTasks = taskDao.getTasksListByListId(listId)
+        val deleted = taskDao.deleteTaskListCascadeAndEnsureDefault(listId, TaskList.DEFAULT_NAME)
+        if (deleted) {
+            val app = getApplication<Application>()
+            listTasks.forEach { item ->
+                TaskReminderManager.cancelTaskReminder(app, item.id)
+                TaskReminderManager.clearTaskNotified(app, item.id)
+            }
+        }
+        deleted
+    }
+
+    fun deleteTaskListCascade(
+        listId: String,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val deleted = deleteTaskListCascadeInternal(listId)
+                withContext(Dispatchers.Main) {
+                    if (deleted) onSuccess() else onError("لیست مورد نظر یافت نشد")
+                }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در حذف لیست وظایف"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    fun deleteTaskListCascade(
+        taskList: TaskList,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        deleteTaskListCascade(taskList.id, onSuccess, onError)
+    }
+
+    internal suspend fun addOrUpdateTaskInternal(task: TaskItem): TaskItem = taskMutationMutex.withLock {
+        val trimmedTitle = task.title.trim()
+        require(trimmedTitle.isNotEmpty()) { "عنوان وظیفه نمی‌تواند خالی باشد" }
+
+        val targetList = taskDao.getTaskListById(task.listId)
+            ?: throw IllegalArgumentException("لیست مورد نظر یافت نشد")
+
+        val existing = taskDao.getTaskById(task.id)
+        val now = System.currentTimeMillis()
+        val normalizedParentId = task.parentTaskId?.takeIf { it.isNotBlank() }
+
+        val sanitizedTask: TaskItem
+        if (normalizedParentId != null) {
+            require(normalizedParentId != task.id) { "وظیفه نمی‌تواند والد خودش باشد" }
+            if (existing != null) {
+                val ownSubtasks = taskDao.getSubtasksListByParentId(existing.id)
+                require(ownSubtasks.isEmpty()) { "وظیفه‌ای که زیرکار دارد نمی‌تواند به زیرکار تبدیل شود" }
+            }
+            val parent = taskDao.getTaskById(normalizedParentId)
+                ?: throw IllegalArgumentException("وظیفه والد یافت نشد")
+            require(parent.listId == targetList.id) { "زیرکار باید در همان لیست وظیفه والد باشد" }
+            require(parent.parentTaskId == null) { "تودرتویی بیش از یک سطح برای زیرکار مجاز نیست" }
+
+            // Subtasks only support title and completion status (Google Tasks parity)
+            sanitizedTask = task.copy(
+                listId = targetList.id,
+                parentTaskId = normalizedParentId,
+                title = trimmedTitle,
+                details = "",
+                dueDateJalali = "",
+                dueTimeMinutes = null,
+                recurrenceType = TaskItem.RECURRENCE_NONE,
+                recurrenceInterval = 1,
+                createdAt = existing?.createdAt ?: task.createdAt,
+                updatedAt = now
+            )
+        } else {
+            val normalizedDate = JalaliCalendarHelper.normalizeJalaliDate(task.dueDateJalali)
+                ?: throw IllegalArgumentException("تاریخ سررسید شمسی معتبر نیست")
+            val timeMinutes = task.dueTimeMinutes
+            require(timeMinutes == null || timeMinutes in 0..1439) {
+                "ساعت سررسید باید بین 0 تا 1439 دقیقه باشد"
+            }
+            require(task.recurrenceType in TaskItem.RECURRENCE_NONE..TaskItem.RECURRENCE_YEARLY) {
+                "نوع تکرار معتبر نیست"
+            }
+            if (task.recurrenceType != TaskItem.RECURRENCE_NONE) {
+                require(normalizedDate.isNotEmpty()) {
+                    "برای وظیفه تکرارشونده انتخاب تاریخ سررسید الزامی است"
+                }
+            }
+            val resolvedInterval = if (task.recurrenceType == TaskItem.RECURRENCE_NONE) {
+                1
+            } else {
+                require(task.recurrenceInterval >= 1) { "فاصله تکرار باید حداقل 1 باشد" }
+                task.recurrenceInterval
+            }
+
+            sanitizedTask = task.copy(
+                listId = targetList.id,
+                parentTaskId = null,
+                title = trimmedTitle,
+                details = task.details.trim(),
+                dueDateJalali = normalizedDate,
+                dueTimeMinutes = timeMinutes,
+                recurrenceType = task.recurrenceType,
+                recurrenceInterval = resolvedInterval,
+                createdAt = existing?.createdAt ?: task.createdAt,
+                updatedAt = now
+            )
+        }
+
+        val scopeChanged = existing == null ||
+            existing.listId != sanitizedTask.listId ||
+            existing.parentTaskId != sanitizedTask.parentTaskId
+
+        val finalTask = if (scopeChanged) {
+            val targetSiblings = taskDao.getTasksInScope(sanitizedTask.listId, sanitizedTask.parentTaskId)
+                .filter { it.id != sanitizedTask.id }
+            sanitizedTask.copy(sortOrder = targetSiblings.size)
+        } else {
+            sanitizedTask
+        }
+
+        taskDao.insertTask(finalTask)
+
+        if (existing != null && existing.listId != finalTask.listId && existing.parentTaskId == null) {
+            val subtasks = taskDao.getSubtasksListByParentId(existing.id)
+            if (subtasks.isNotEmpty()) {
+                val movedSubtasks = subtasks.mapIndexed { idx, sub ->
+                    sub.copy(listId = finalTask.listId, sortOrder = idx, updatedAt = now)
+                }
+                taskDao.updateTasks(movedSubtasks)
+            }
+        }
+
+        if (existing != null && (existing.listId != finalTask.listId || existing.parentTaskId != finalTask.parentTaskId)) {
+            renumberScopeLocked(existing.listId, existing.parentTaskId, now)
+        }
+        renumberScopeLocked(finalTask.listId, finalTask.parentTaskId, now)
+
+        val savedTask = taskDao.getTaskById(finalTask.id) ?: finalTask
+        val app = getApplication<Application>()
+        if (existing != null &&
+            (existing.dueDateJalali != savedTask.dueDateJalali ||
+                existing.dueTimeMinutes != savedTask.dueTimeMinutes)
+        ) {
+            TaskReminderManager.clearTaskNotified(app, savedTask.id)
+        }
+        if (!savedTask.isCompleted &&
+            !savedTask.isSubtask &&
+            savedTask.dueTimeMinutes != null &&
+            TaskReminderManager.isRemindersEnabled(app)
+        ) {
+            TaskReminderManager.scheduleTaskReminder(app, savedTask)
+        } else {
+            TaskReminderManager.cancelTaskReminder(app, savedTask.id)
+        }
+        savedTask
+    }
+
+    fun addOrUpdateTask(
+        task: TaskItem,
+        onSuccess: (TaskItem) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val saved = addOrUpdateTaskInternal(task)
+                withContext(Dispatchers.Main) { onSuccess(saved) }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در ذخیره وظیفه"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    internal suspend fun deleteTaskWithSubtasksInternal(taskId: String): Boolean = taskMutationMutex.withLock {
+        val existing = taskDao.getTaskById(taskId) ?: return@withLock false
+        val deleted = taskDao.deleteTaskWithSubtasks(taskId)
+        if (deleted) {
+            val app = getApplication<Application>()
+            TaskReminderManager.cancelTaskReminder(app, taskId)
+            TaskReminderManager.clearTaskNotified(app, taskId)
+            renumberScopeLocked(existing.listId, existing.parentTaskId, System.currentTimeMillis())
+        }
+        deleted
+    }
+
+    fun deleteTaskWithSubtasks(
+        taskId: String,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val deleted = deleteTaskWithSubtasksInternal(taskId)
+                withContext(Dispatchers.Main) {
+                    if (deleted) onSuccess() else onError("وظیفه مورد نظر یافت نشد")
+                }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در حذف وظیفه"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    fun deleteTaskWithSubtasks(
+        task: TaskItem,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        deleteTaskWithSubtasks(task.id, onSuccess, onError)
+    }
+
+    internal suspend fun toggleTaskCompletionWithResultInternal(
+        taskId: String,
+        todayJalali: String = JalaliCalendarHelper.getCurrentJalaliDate().toString()
+    ): Pair<TaskItem, TaskItem?>? = taskMutationMutex.withLock {
+        val existing = taskDao.getTaskById(taskId) ?: return@withLock null
+        val now = System.currentTimeMillis()
+        val wasCompleted = existing.completedAt != null
+        val toggled = existing.copy(
+            completedAt = if (wasCompleted) null else now,
+            updatedAt = now
+        )
+
+        var createdNextParent: TaskItem? = null
+        var createdNextSubtasks: List<TaskItem> = emptyList()
+
+        if (!wasCompleted &&
+            existing.parentTaskId == null &&
+            existing.recurrenceType != TaskItem.RECURRENCE_NONE &&
+            JalaliCalendarHelper.isValidJalaliDate(existing.dueDateJalali)
+        ) {
+            val nextDue = TaskRecurrenceManager.calculateNextDueDate(
+                completedDueDateJalali = existing.dueDateJalali,
+                recurrenceType = existing.recurrenceType,
+                recurrenceInterval = existing.recurrenceInterval,
+                todayJalali = todayJalali
+            )
+            if (nextDue != null) {
+                val listTasks = taskDao.getTasksListByListId(existing.listId)
+                val duplicateExists = listTasks.any { candidate ->
+                    candidate.id != existing.id &&
+                        candidate.parentTaskId == null &&
+                        candidate.completedAt == null &&
+                        candidate.title.trim() == existing.title.trim() &&
+                        candidate.recurrenceType == existing.recurrenceType &&
+                        candidate.dueDateJalali == nextDue
+                }
+                if (!duplicateExists) {
+                    val nextSortOrder = listTasks.count { it.parentTaskId == null }
+                    val nextParentId = UUID.randomUUID().toString()
+                    createdNextParent = TaskItem(
+                        id = nextParentId,
+                        listId = existing.listId,
+                        parentTaskId = null,
+                        title = existing.title,
+                        details = existing.details,
+                        dueDateJalali = nextDue,
+                        dueTimeMinutes = existing.dueTimeMinutes,
+                        completedAt = null,
+                        sortOrder = nextSortOrder,
+                        recurrenceType = existing.recurrenceType,
+                        recurrenceInterval = existing.recurrenceInterval.coerceAtLeast(1),
+                        createdAt = now,
+                        updatedAt = now
+                    )
+                    val existingSubtasks = taskDao.getSubtasksListByParentId(existing.id)
+                        .sortedWith(compareBy<TaskItem> { it.sortOrder }.thenBy { it.createdAt })
+                    createdNextSubtasks = existingSubtasks.mapIndexed { index, sub ->
+                        TaskItem(
+                            id = UUID.randomUUID().toString(),
+                            listId = existing.listId,
+                            parentTaskId = nextParentId,
+                            title = sub.title,
+                            details = "",
+                            dueDateJalali = "",
+                            dueTimeMinutes = null,
+                            completedAt = null,
+                            sortOrder = index,
+                            recurrenceType = TaskItem.RECURRENCE_NONE,
+                            recurrenceInterval = 1,
+                            createdAt = now,
+                            updatedAt = now
+                        )
+                    }
+                }
+            }
+        }
+
+        taskDao.completeTaskAndInsertNextOccurrence(
+            completedTask = toggled,
+            nextParentTask = createdNextParent,
+            nextSubtasks = createdNextSubtasks
+        )
+
+        val app = getApplication<Application>()
+        if (toggled.isCompleted) {
+            TaskReminderManager.cancelTaskReminder(app, toggled.id)
+            TaskReminderManager.clearTaskNotified(app, toggled.id)
+            if (createdNextParent != null &&
+                createdNextParent.dueTimeMinutes != null &&
+                TaskReminderManager.isRemindersEnabled(app)
+            ) {
+                TaskReminderManager.clearTaskNotified(app, createdNextParent.id)
+                TaskReminderManager.scheduleTaskReminder(app, createdNextParent)
+            }
+        } else {
+            TaskReminderManager.clearTaskNotified(app, toggled.id)
+            if (!toggled.isSubtask &&
+                toggled.dueTimeMinutes != null &&
+                TaskReminderManager.isRemindersEnabled(app)
+            ) {
+                TaskReminderManager.scheduleTaskReminder(app, toggled)
+            }
+        }
+
+        toggled to createdNextParent
+    }
+
+    internal suspend fun toggleTaskCompletionInternal(taskId: String): TaskItem? {
+        return toggleTaskCompletionWithResultInternal(taskId)?.first
+    }
+
+    fun toggleTaskCompletion(
+        taskId: String,
+        onSuccess: (TaskItem) -> Unit = {},
+        onError: (String) -> Unit = {},
+        onNextOccurrenceCreated: (TaskItem) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val result = toggleTaskCompletionWithResultInternal(taskId)
+                withContext(Dispatchers.Main) {
+                    if (result != null) {
+                        onSuccess(result.first)
+                        result.second?.let(onNextOccurrenceCreated)
+                    } else {
+                        onError("وظیفه مورد نظر یافت نشد")
+                    }
+                }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در تغییر وضعیت وظیفه"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    internal suspend fun moveTaskToListInternal(taskId: String, targetListId: String): TaskItem = taskMutationMutex.withLock {
+        val existing = taskDao.getTaskById(taskId)
+            ?: throw IllegalArgumentException("وظیفه مورد نظر یافت نشد")
+        val targetList = taskDao.getTaskListById(targetListId)
+            ?: throw IllegalArgumentException("لیست مقصد یافت نشد")
+
+        if (existing.listId == targetList.id && existing.parentTaskId == null) {
+            return@withLock existing
+        }
+
+        val now = System.currentTimeMillis()
+        val targetTopLevel = taskDao.getTasksInScope(targetList.id, null)
+            .filter { it.id != existing.id }
+        val movedTask = existing.copy(
+            listId = targetList.id,
+            parentTaskId = null,
+            sortOrder = targetTopLevel.size,
+            updatedAt = now
+        )
+        val subtasks = taskDao.getSubtasksListByParentId(existing.id)
+        val movedSubtasks = subtasks.mapIndexed { idx, sub ->
+            sub.copy(
+                listId = targetList.id,
+                sortOrder = idx,
+                updatedAt = now
+            )
+        }
+        taskDao.updateTasks(listOf(movedTask) + movedSubtasks)
+
+        renumberScopeLocked(existing.listId, existing.parentTaskId, now)
+        renumberScopeLocked(targetList.id, null, now)
+
+        taskDao.getTaskById(existing.id) ?: movedTask
+    }
+
+    fun moveTaskToList(
+        taskId: String,
+        targetListId: String,
+        onSuccess: (TaskItem) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val moved = moveTaskToListInternal(taskId, targetListId)
+                withContext(Dispatchers.Main) { onSuccess(moved) }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در انتقال وظیفه"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    internal suspend fun setTaskParentInternal(taskId: String, newParentTaskId: String?): TaskItem = taskMutationMutex.withLock {
+        val existing = taskDao.getTaskById(taskId)
+            ?: throw IllegalArgumentException("وظیفه مورد نظر یافت نشد")
+        val normalizedParentId = newParentTaskId?.takeIf { it.isNotBlank() }
+        if (existing.parentTaskId == normalizedParentId) {
+            return@withLock existing
+        }
+
+        val now = System.currentTimeMillis()
+        val updated = if (normalizedParentId != null) {
+            require(normalizedParentId != taskId) { "وظیفه نمی‌تواند والد خودش باشد" }
+            val ownSubtasks = taskDao.getSubtasksListByParentId(taskId)
+            require(ownSubtasks.isEmpty()) { "وظیفه‌ای که زیرکار دارد نمی‌تواند زیرکار شود" }
+
+            val parent = taskDao.getTaskById(normalizedParentId)
+                ?: throw IllegalArgumentException("وظیفه والد یافت نشد")
+            require(parent.listId == existing.listId) { "وظیفه والد باید در همان لیست باشد" }
+            require(parent.parentTaskId == null) { "تودرتویی بیش از یک سطح مجاز نیست" }
+
+            val targetSiblings = taskDao.getTasksInScope(existing.listId, normalizedParentId)
+            existing.copy(
+                parentTaskId = normalizedParentId,
+                details = "",
+                dueDateJalali = "",
+                dueTimeMinutes = null,
+                recurrenceType = TaskItem.RECURRENCE_NONE,
+                recurrenceInterval = 1,
+                sortOrder = targetSiblings.size,
+                updatedAt = now
+            )
+        } else {
+            val targetSiblings = taskDao.getTasksInScope(existing.listId, null)
+            existing.copy(
+                parentTaskId = null,
+                sortOrder = targetSiblings.size,
+                updatedAt = now
+            )
+        }
+
+        taskDao.updateTask(updated)
+        renumberScopeLocked(existing.listId, existing.parentTaskId, now)
+        renumberScopeLocked(updated.listId, updated.parentTaskId, now)
+
+        val refreshed = taskDao.getTaskById(taskId) ?: updated
+        val app = getApplication<Application>()
+        if (refreshed.isSubtask) {
+            TaskReminderManager.cancelTaskReminder(app, refreshed.id)
+            TaskReminderManager.clearTaskNotified(app, refreshed.id)
+        }
+        refreshed
+    }
+
+    fun setTaskParent(
+        taskId: String,
+        newParentTaskId: String?,
+        onSuccess: (TaskItem) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val updated = setTaskParentInternal(taskId, newParentTaskId)
+                withContext(Dispatchers.Main) { onSuccess(updated) }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در تغییر سطح وظیفه"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    internal suspend fun reorderTasksInternal(
+        listId: String,
+        parentTaskId: String?,
+        orderedTaskIds: List<String>
+    ) = taskMutationMutex.withLock {
+        taskDao.reorderTasksInScope(
+            listId = listId,
+            parentTaskId = parentTaskId,
+            orderedTaskIds = orderedTaskIds,
+            nowMs = System.currentTimeMillis()
+        )
+    }
+
+    fun reorderTasks(
+        listId: String,
+        parentTaskId: String?,
+        orderedTaskIds: List<String>,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                reorderTasksInternal(listId, parentTaskId, orderedTaskIds)
+                withContext(Dispatchers.Main) { onSuccess() }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در مرتب‌سازی وظایف"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    internal suspend fun restoreTasksInternal(tasksToRestore: List<TaskItem>): List<TaskItem> = taskMutationMutex.withLock {
+        if (tasksToRestore.isEmpty()) return@withLock emptyList()
+
+        val existingLists = taskDao.getAllTaskListsList()
+        val fallbackListId = existingLists.firstOrNull { it.name == TaskList.DEFAULT_NAME }?.id
+            ?: existingLists.firstOrNull()?.id
+            ?: taskDao.ensureDefaultTaskList(TaskList.DEFAULT_NAME).id
+        val validListIds = existingLists.map { it.id }.toSet()
+
+        val parents = tasksToRestore.filter { it.parentTaskId == null }
+        val subtasks = tasksToRestore.filter { it.parentTaskId != null }
+
+        val resolvedParents = parents.map { parent ->
+            if (parent.listId in validListIds) parent else parent.copy(listId = fallbackListId)
+        }
+        val parentListMap = resolvedParents.associate { it.id to it.listId }
+
+        val resolvedSubtasks = subtasks.mapNotNull { sub ->
+            val parentId = sub.parentTaskId ?: return@mapNotNull null
+            val resolvedListId = parentListMap[parentId]
+                ?: taskDao.getTaskById(parentId)?.listId
+                ?: return@mapNotNull null
+            sub.copy(listId = resolvedListId)
+        }
+
+        val finalToInsert = (resolvedParents + resolvedSubtasks).sortedBy { it.sortOrder }
+
+        resolvedParents.groupBy { it.listId }.forEach { (listId, restoredInList) ->
+            val currentSiblings = taskDao.getTasksInScope(listId, null)
+                .filter { sib -> restoredInList.none { it.id == sib.id } }
+                .sortedBy { it.sortOrder }
+            if (currentSiblings.isNotEmpty()) {
+                val restoredByOrder = restoredInList.associateBy { it.sortOrder }
+                val maxIdx = currentSiblings.size + restoredInList.size
+                val updatedSiblings = mutableListOf<TaskItem>()
+                var sibIdx = 0
+                for (pos in 0 until maxIdx) {
+                    if (pos !in restoredByOrder && sibIdx < currentSiblings.size) {
+                        val sibling = currentSiblings[sibIdx]
+                        if (sibling.sortOrder != pos) {
+                            updatedSiblings.add(sibling.copy(sortOrder = pos))
+                        }
+                        sibIdx++
+                    }
+                }
+                while (sibIdx < currentSiblings.size) {
+                    val sibling = currentSiblings[sibIdx]
+                    val nextPos = maxOf(maxIdx, sibIdx)
+                    if (sibling.sortOrder != nextPos) {
+                        updatedSiblings.add(sibling.copy(sortOrder = nextPos))
+                    }
+                    sibIdx++
+                }
+                if (updatedSiblings.isNotEmpty()) {
+                    taskDao.updateTasks(updatedSiblings)
+                }
+            }
+        }
+
+        taskDao.insertTasks(finalToInsert)
+        val app = getApplication<Application>()
+        resolvedParents.forEach { restored ->
+            if (!restored.isCompleted &&
+                restored.dueTimeMinutes != null &&
+                TaskReminderManager.isRemindersEnabled(app)
+            ) {
+                TaskReminderManager.scheduleTaskReminder(app, restored)
+            } else {
+                TaskReminderManager.cancelTaskReminder(app, restored.id)
+            }
+        }
+        finalToInsert
+    }
+
+    fun restoreTasks(
+        tasksToRestore: List<TaskItem>,
+        onSuccess: (List<TaskItem>) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val restored = restoreTasksInternal(tasksToRestore)
+                withContext(Dispatchers.Main) { onSuccess(restored) }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در بازگردانی وظیفه"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    private suspend fun renumberScopeLocked(listId: String, parentTaskId: String?, nowMs: Long) {
+        val current = taskDao.getTasksInScope(listId, parentTaskId)
+        val changed = current.mapIndexedNotNull { index, item ->
+            if (item.sortOrder != index) {
+                item.copy(sortOrder = index, updatedAt = nowMs)
+            } else {
+                null
+            }
+        }
+        if (changed.isNotEmpty()) {
+            taskDao.updateTasks(changed)
+        }
     }
 }
 

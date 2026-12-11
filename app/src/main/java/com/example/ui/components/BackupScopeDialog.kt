@@ -94,19 +94,28 @@ fun BackupScopeDialog(
                         .clickable { selectedScope = BackupScope.APP_DATA_ONLY }
                         .testTag("scope_option_app_data")
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                     ) {
-                        RadioButton(
-                            selected = (selectedScope == BackupScope.APP_DATA_ONLY),
-                            onClick = { selectedScope = BackupScope.APP_DATA_ONLY }
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = (selectedScope == BackupScope.APP_DATA_ONLY),
+                                onClick = { selectedScope = BackupScope.APP_DATA_ONLY }
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "فقط داده‌های اپ (.enc)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (selectedScope == BackupScope.APP_DATA_ONLY) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
                         Text(
-                            text = "فقط داده‌های اپ (.enc)",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = if (selectedScope == BackupScope.APP_DATA_ONLY) FontWeight.Bold else FontWeight.Normal
+                            text = "کارت‌ها، مدارک، پسوردها و وظایف",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 44.dp, bottom = 4.dp)
                         )
                     }
                 }

@@ -2,12 +2,15 @@ package com.example.util
 
 import android.content.Context
 import android.net.Uri
+import androidx.room.withTransaction
 import com.example.data.local.CartinoDatabase
 import com.example.data.model.BankCard
 import com.example.data.model.DocumentGroup
 import com.example.data.model.IdentityDocument
 import com.example.data.model.PasswordEntry
 import com.example.data.model.PasswordGroup
+import com.example.data.model.TaskItem
+import com.example.data.model.TaskList
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +27,7 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 data class BackupRestoreResult(
@@ -35,11 +39,15 @@ data class BackupRestoreResult(
     val updatedPasswordsCount: Int = 0,
     val skippedPasswordsCount: Int = 0,
     val newDocGroupsCount: Int = 0,
-    val reusedDocGroupsCount: Int = 0
+    val reusedDocGroupsCount: Int = 0,
+    val newTaskListsCount: Int = 0,
+    val reusedTaskListsCount: Int = 0,
+    val restoredTasksCount: Int = 0,
+    val skippedTasksCount: Int = 0
 )
 
 data class BackupPayload(
-    val version: Int = 3,
+    val version: Int = 4,
     val totpSecret: String = "",
     val timestamp: Long = System.currentTimeMillis(),
     val totpRequired: Boolean = false,
@@ -47,7 +55,9 @@ data class BackupPayload(
     val documents: List<IdentityDocument> = emptyList(),
     val passwordGroups: List<PasswordGroup> = emptyList(),
     val passwordEntries: List<PasswordEntry> = emptyList(),
-    val documentGroups: List<DocumentGroup> = emptyList()
+    val documentGroups: List<DocumentGroup> = emptyList(),
+    val taskLists: List<TaskList> = emptyList(),
+    val tasks: List<TaskItem> = emptyList()
 )
 
 data class WebDavConfig(
@@ -60,6 +70,8 @@ data class WebDavConfig(
 class VaultArchiveNotFoundException(message: String) : IllegalStateException(message)
 
 object BackupSyncManager {
+
+    const val CURRENT_PAYLOAD_VERSION = 4
 
     private val moshi = Moshi.Builder()
         .add(KotlinJsonAdapterFactory())
@@ -142,6 +154,8 @@ object BackupSyncManager {
         val docGroups = db.identityDocumentDao().getAllGroups().first()
         val groups = db.passwordDao().getAllGroups().first()
         val entries = db.passwordDao().getAllEntries().first().map { it.decrypted() }
+        val taskLists = db.taskDao().getAllTaskListsList()
+        val tasks = db.taskDao().getAllTasksList()
 
         val totpActive = isTotpEnabledInPrefs(context)
         val secret = if (totpActive) getTotpSecretFromPrefs(context) else ""
@@ -150,18 +164,20 @@ object BackupSyncManager {
         }
         SyncLogger.log(
             "BACKUP",
-            "تعداد کارت‌ها: ${cards.size} | تعداد مدارک: ${docs.size} (${docGroups.size} گروه) | تعداد گروه‌های پسورد: ${groups.size} | تعداد پسوردها: ${entries.size} | TOTP: ${if (totpActive) "فعال" else "غیرفعال"}"
+            "تعداد کارت‌ها: ${cards.size} | تعداد مدارک: ${docs.size} (${docGroups.size} گروه) | تعداد گروه‌های پسورد: ${groups.size} | تعداد پسوردها: ${entries.size} | تعداد لیست‌های وظیفه: ${taskLists.size} | تعداد وظایف: ${tasks.size} | TOTP: ${if (totpActive) "فعال" else "غیرفعال"}"
         )
 
         val payload = BackupPayload(
-            version = 3,
+            version = CURRENT_PAYLOAD_VERSION,
             totpSecret = secret,
             totpRequired = totpActive,
             cards = cards,
             documents = docs,
             passwordGroups = groups,
             passwordEntries = entries,
-            documentGroups = docGroups
+            documentGroups = docGroups,
+            taskLists = taskLists,
+            tasks = tasks
         )
 
         val adapter = moshi.adapter(BackupPayload::class.java)
@@ -190,6 +206,10 @@ object BackupSyncManager {
         val payload = adapter.fromJson(decryptedJson) ?: run {
             SyncLogger.log("RESTORE", "خطا: ساختار JSON بسته بازیابی معتبر نیست")
             throw IllegalArgumentException("فرمت محتوای بک‌آپ خوانا نیست")
+        }
+        if (payload.version !in 1..CURRENT_PAYLOAD_VERSION) {
+            SyncLogger.log("RESTORE", "خطا: نسخه بک‌آپ (${payload.version}) پشتیبانی نمی‌شود")
+            throw IllegalArgumentException("نسخه فایل پشتیبان (\u2068${payload.version}\u2069) پشتیبانی نمی‌شود")
         }
 
         Pair(payload.totpRequired, payload.totpSecret.isNotBlank())
@@ -232,6 +252,10 @@ object BackupSyncManager {
         val payload = adapter.fromJson(decryptedJson) ?: run {
             SyncLogger.log("RESTORE", "خطا: ساختار JSON بسته بازیابی معتبر نیست")
             throw IllegalArgumentException("فرمت محتوای بک‌آپ خوانا نیست")
+        }
+        if (payload.version !in 1..CURRENT_PAYLOAD_VERSION) {
+            SyncLogger.log("RESTORE", "خطا: نسخه بک‌آپ (${payload.version}) پشتیبانی نمی‌شود")
+            throw IllegalArgumentException("نسخه فایل پشتیبان (\u2068${payload.version}\u2069) پشتیبانی نمی‌شود")
         }
 
         if (payload.totpRequired) {
@@ -462,9 +486,17 @@ object BackupSyncManager {
             }
         }
 
+        val taskSummary = restoreTasksFromPayload(db, payload)
+        if (taskSummary.restoredTasksCount > 0) {
+            TaskReminderManager.rescheduleAllFutureReminders(
+                context = context,
+                tasks = db.taskDao().getAllTasksList()
+            )
+        }
+
         SyncLogger.log(
             "RESTORE",
-            "بازیابی با موفقیت انجام شد: $addedCards کارت، $addedDocs مدرک ($newDocGroupsCount گروه جدید مدارک، $reusedDocGroupsCount گروه تطبیق‌یافته)، $addedPasswords پسورد جدید، $updatedPasswords به‌روزرسانی، $skippedPasswords ردشده ($newGroupsCount گروه جدید پسورد، $reusedGroupsCount گروه تطبیق‌یافته)"
+            "بازیابی با موفقیت انجام شد: $addedCards کارت، $addedDocs مدرک ($newDocGroupsCount گروه جدید مدارک، $reusedDocGroupsCount گروه تطبیق‌یافته)، $addedPasswords پسورد جدید، $updatedPasswords به‌روزرسانی، $skippedPasswords ردشده ($newGroupsCount گروه جدید پسورد، $reusedGroupsCount گروه تطبیق‌یافته)، ${taskSummary.newTaskListsCount} لیست وظیفه جدید، ${taskSummary.reusedTaskListsCount} لیست وظیفه تطبیق‌یافته، ${taskSummary.restoredTasksCount} وظیفه جدید، ${taskSummary.skippedTasksCount} وظیفه تکراری ردشده"
         )
         BackupRestoreResult(
             cardsCount = addedCards,
@@ -475,8 +507,280 @@ object BackupSyncManager {
             updatedPasswordsCount = updatedPasswords,
             skippedPasswordsCount = skippedPasswords,
             newDocGroupsCount = newDocGroupsCount,
-            reusedDocGroupsCount = reusedDocGroupsCount
+            reusedDocGroupsCount = reusedDocGroupsCount,
+            newTaskListsCount = taskSummary.newTaskListsCount,
+            reusedTaskListsCount = taskSummary.reusedTaskListsCount,
+            restoredTasksCount = taskSummary.restoredTasksCount,
+            skippedTasksCount = taskSummary.skippedTasksCount
         )
+    }
+
+    private data class TaskRestoreSummary(
+        val newTaskListsCount: Int = 0,
+        val reusedTaskListsCount: Int = 0,
+        val restoredTasksCount: Int = 0,
+        val skippedTasksCount: Int = 0
+    )
+
+    private data class IndexedPayloadTask(
+        val index: Int,
+        val task: TaskItem,
+        val resolvedRootParentId: String? = null
+    )
+
+    private suspend fun restoreTasksFromPayload(
+        db: CartinoDatabase,
+        payload: BackupPayload
+    ): TaskRestoreSummary {
+        if (payload.taskLists.isEmpty() && payload.tasks.isEmpty()) {
+            return TaskRestoreSummary()
+        }
+
+        val taskDao = db.taskDao()
+        return db.withTransaction {
+            val existingLists = taskDao.getAllTaskListsList()
+            val existingListsById = existingLists.associateBy { it.id }.toMutableMap()
+            val existingListsByNormName = mutableMapOf<String, TaskList>()
+            existingLists.forEach { list ->
+                existingListsByNormName.putIfAbsent(list.name.trim().lowercase(Locale.ROOT), list)
+            }
+            val listIdMap = mutableMapOf<String, String>()
+            var nextListSortOrder = (existingLists.maxOfOrNull { it.sortOrder } ?: -1) + 1
+            var newTaskListsCount = 0
+            var reusedTaskListsCount = 0
+
+            val orderedBackupLists = payload.taskLists.sortedWith(
+                compareBy<TaskList>({ it.sortOrder }, { it.createdAt })
+            )
+            for (backupList in orderedBackupLists) {
+                val cleanName = backupList.name.trim().ifBlank { TaskList.DEFAULT_NAME }
+                val normKey = cleanName.lowercase(Locale.ROOT)
+                val existingMatch = existingListsByNormName[normKey]
+                if (existingMatch != null) {
+                    if (backupList.id.isNotBlank()) {
+                        listIdMap[backupList.id] = existingMatch.id
+                    }
+                    reusedTaskListsCount++
+                } else {
+                    val resolvedId = if (backupList.id.isNotBlank() && !existingListsById.containsKey(backupList.id)) {
+                        backupList.id
+                    } else {
+                        UUID.randomUUID().toString()
+                    }
+                    val newList = TaskList(
+                        id = resolvedId,
+                        name = cleanName,
+                        sortOrder = nextListSortOrder++,
+                        createdAt = backupList.createdAt
+                    )
+                    taskDao.insertTaskList(newList)
+                    existingListsById[newList.id] = newList
+                    existingListsByNormName[normKey] = newList
+                    if (backupList.id.isNotBlank()) {
+                        listIdMap[backupList.id] = newList.id
+                    }
+                    newTaskListsCount++
+                }
+            }
+
+            suspend fun resolveFallbackDefaultListId(): String {
+                val defaultKey = TaskList.DEFAULT_NAME.lowercase(Locale.ROOT)
+                existingListsByNormName[defaultKey]?.let { return it.id }
+                existingListsById.values.minByOrNull { it.sortOrder }?.let { return it.id }
+                val created = taskDao.ensureDefaultTaskList(TaskList.DEFAULT_NAME)
+                existingListsById[created.id] = created
+                existingListsByNormName.putIfAbsent(created.name.trim().lowercase(Locale.ROOT), created)
+                nextListSortOrder = maxOf(nextListSortOrder, created.sortOrder + 1)
+                newTaskListsCount++
+                return created.id
+            }
+
+            val existingTasks = taskDao.getAllTasksList()
+            val existingTasksById = existingTasks.associateBy { it.id }.toMutableMap()
+
+            val seenPayloadIds = mutableSetOf<String>()
+            val dedupedPayload = mutableListOf<IndexedPayloadTask>()
+            payload.tasks.forEachIndexed { idx, task ->
+                if (task.id.isBlank() || seenPayloadIds.add(task.id)) {
+                    dedupedPayload.add(IndexedPayloadTask(index = idx, task = task))
+                }
+            }
+            val payloadTasksById = dedupedPayload
+                .filter { it.task.id.isNotBlank() }
+                .associateBy { it.task.id }
+
+            fun resolveRootParentId(task: TaskItem): String? {
+                var currentParentId = task.parentTaskId?.takeIf { it.isNotBlank() } ?: return null
+                if (currentParentId == task.id) return null
+                val visited = mutableSetOf<String>()
+                if (task.id.isNotBlank()) visited.add(task.id)
+
+                while (true) {
+                    if (!visited.add(currentParentId)) {
+                        return null
+                    }
+                    val dbParent = existingTasksById[currentParentId]
+                    if (dbParent != null) {
+                        val nextParent = dbParent.parentTaskId?.takeIf { it.isNotBlank() }
+                        if (nextParent == null) {
+                            return dbParent.id
+                        }
+                        currentParentId = nextParent
+                        continue
+                    }
+                    val payloadParent = payloadTasksById[currentParentId]
+                    if (payloadParent != null) {
+                        val nextParent = payloadParent.task.parentTaskId?.takeIf { it.isNotBlank() }
+                        if (nextParent == null) {
+                            return payloadParent.task.id
+                        }
+                        currentParentId = nextParent
+                        continue
+                    }
+                    return null
+                }
+            }
+
+            val resolvedPayload = dedupedPayload.map { item ->
+                item.copy(resolvedRootParentId = resolveRootParentId(item.task))
+            }
+
+            val topLevelItems = resolvedPayload
+                .filter { it.resolvedRootParentId == null }
+                .sortedWith(compareBy<IndexedPayloadTask>({ it.task.sortOrder }, { it.task.createdAt }, { it.index }))
+
+            val subtaskItems = resolvedPayload
+                .filter { it.resolvedRootParentId != null }
+                .sortedWith(compareBy<IndexedPayloadTask>({ it.task.sortOrder }, { it.task.createdAt }, { it.index }))
+
+            val scopeNextSortOrder = mutableMapOf<Pair<String, String?>, Int>()
+            fun nextAppendSortOrder(listId: String, parentTaskId: String?): Int {
+                val key = listId to parentTaskId
+                val next = scopeNextSortOrder.getOrPut(key) {
+                    val currentMax = existingTasksById.values
+                        .filter { it.listId == listId && it.parentTaskId == parentTaskId }
+                        .maxOfOrNull { it.sortOrder }
+                        ?: -1
+                    currentMax + 1
+                }
+                scopeNextSortOrder[key] = next + 1
+                return next
+            }
+
+            val tasksToInsert = mutableListOf<TaskItem>()
+            val touchedScopes = linkedSetOf<Pair<String, String?>>()
+            var restoredTasksCount = 0
+            var skippedTasksCount = 0
+
+            // Pass 1: Top-level tasks
+            for (item in topLevelItems) {
+                val raw = item.task
+                if (raw.id.isNotBlank() && existingTasksById.containsKey(raw.id)) {
+                    skippedTasksCount++
+                    continue
+                }
+                val resolvedId = raw.id.ifBlank { UUID.randomUUID().toString() }
+                val resolvedListId = listIdMap[raw.listId]
+                    ?: existingListsById[raw.listId]?.id
+                    ?: resolveFallbackDefaultListId()
+
+                val cleanDate = JalaliCalendarHelper.normalizeJalaliDate(raw.dueDateJalali) ?: ""
+                val cleanTime = raw.dueTimeMinutes?.takeIf { it in 0..1439 }
+                val validRecurrence = raw.recurrenceType in TaskItem.RECURRENCE_NONE..TaskItem.RECURRENCE_YEARLY &&
+                    cleanDate.isNotEmpty()
+                val cleanRecurrenceType = if (validRecurrence) raw.recurrenceType else TaskItem.RECURRENCE_NONE
+                val cleanRecurrenceInterval = if (cleanRecurrenceType == TaskItem.RECURRENCE_NONE) {
+                    1
+                } else {
+                    raw.recurrenceInterval.coerceAtLeast(1)
+                }
+
+                val appendSortOrder = nextAppendSortOrder(resolvedListId, null)
+                val prepared = raw.copy(
+                    id = resolvedId,
+                    listId = resolvedListId,
+                    parentTaskId = null,
+                    dueDateJalali = cleanDate,
+                    dueTimeMinutes = cleanTime,
+                    sortOrder = appendSortOrder,
+                    recurrenceType = cleanRecurrenceType,
+                    recurrenceInterval = cleanRecurrenceInterval
+                )
+                tasksToInsert.add(prepared)
+                existingTasksById[prepared.id] = prepared
+                touchedScopes.add(resolvedListId to null)
+                restoredTasksCount++
+            }
+
+            // Pass 2: Subtasks (with parent guaranteed in DB/map, depth flattened to 1, forbidden fields cleared)
+            for (item in subtaskItems) {
+                val raw = item.task
+                if (raw.id.isNotBlank() && existingTasksById.containsKey(raw.id)) {
+                    skippedTasksCount++
+                    continue
+                }
+                val resolvedId = raw.id.ifBlank { UUID.randomUUID().toString() }
+                val resolvedParent = item.resolvedRootParentId?.let { existingTasksById[it] }
+                if (resolvedParent == null) {
+                    val fallbackListId = listIdMap[raw.listId]
+                        ?: existingListsById[raw.listId]?.id
+                        ?: resolveFallbackDefaultListId()
+                    val appendSortOrder = nextAppendSortOrder(fallbackListId, null)
+                    val prepared = raw.copy(
+                        id = resolvedId,
+                        listId = fallbackListId,
+                        parentTaskId = null,
+                        dueDateJalali = JalaliCalendarHelper.normalizeJalaliDate(raw.dueDateJalali) ?: "",
+                        dueTimeMinutes = raw.dueTimeMinutes?.takeIf { it in 0..1439 },
+                        sortOrder = appendSortOrder
+                    )
+                    tasksToInsert.add(prepared)
+                    existingTasksById[prepared.id] = prepared
+                    touchedScopes.add(fallbackListId to null)
+                    restoredTasksCount++
+                    continue
+                }
+
+                val resolvedListId = resolvedParent.listId
+                val appendSortOrder = nextAppendSortOrder(resolvedListId, resolvedParent.id)
+                val prepared = raw.copy(
+                    id = resolvedId,
+                    listId = resolvedListId,
+                    parentTaskId = resolvedParent.id,
+                    details = "",
+                    dueDateJalali = "",
+                    dueTimeMinutes = null,
+                    sortOrder = appendSortOrder,
+                    recurrenceType = TaskItem.RECURRENCE_NONE,
+                    recurrenceInterval = 1
+                )
+                tasksToInsert.add(prepared)
+                existingTasksById[prepared.id] = prepared
+                touchedScopes.add(resolvedListId to resolvedParent.id)
+                restoredTasksCount++
+            }
+
+            if (tasksToInsert.isNotEmpty()) {
+                taskDao.insertTasks(tasksToInsert)
+            }
+
+            for ((scopeListId, scopeParentId) in touchedScopes) {
+                val scopeTasks = taskDao.getTasksInScope(scopeListId, scopeParentId)
+                val renumbered = scopeTasks.mapIndexedNotNull { index, task ->
+                    if (task.sortOrder != index) task.copy(sortOrder = index) else null
+                }
+                if (renumbered.isNotEmpty()) {
+                    taskDao.updateTasks(renumbered)
+                }
+            }
+
+            TaskRestoreSummary(
+                newTaskListsCount = newTaskListsCount,
+                reusedTaskListsCount = reusedTaskListsCount,
+                restoredTasksCount = restoredTasksCount,
+                skippedTasksCount = skippedTasksCount
+            )
+        }
     }
 
     /**
