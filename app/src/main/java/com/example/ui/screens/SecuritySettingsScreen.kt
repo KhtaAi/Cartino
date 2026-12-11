@@ -98,8 +98,12 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.example.ui.CartinoViewModel
+import com.example.util.ReminderReliabilityHelper
 import com.example.util.SecurityManager
+import com.example.util.TaskNotificationManager
 import com.example.util.findActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -169,12 +173,26 @@ fun SecuritySettingsScreen(
         }
     )
 
+    var isRemindersSectionExpanded by remember { mutableStateOf(true) }
     var isGroup1Expanded by remember { mutableStateOf(false) }
     var isGroup2Expanded by remember { mutableStateOf(false) }
     var isGroup3Expanded by remember { mutableStateOf(false) }
 
     var showTotpSetupDialog by remember { mutableStateOf(false) }
     var showTotpDisableConfirmDialog by remember { mutableStateOf(false) }
+    var showBatteryHelpDialog by remember { mutableStateOf(false) }
+
+    var isIgnoringBattery by remember(context) {
+        mutableStateOf(ReminderReliabilityHelper.isIgnoringBatteryOptimizations(context))
+    }
+    var areNotificationsEnabled by remember(context) {
+        mutableStateOf(ReminderReliabilityHelper.areNotificationsEnabled(context))
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        isIgnoringBattery = ReminderReliabilityHelper.isIgnoringBatteryOptimizations(context)
+        areNotificationsEnabled = ReminderReliabilityHelper.areNotificationsEnabled(context)
+    }
 
     Column(
         modifier = modifier
@@ -202,6 +220,232 @@ fun SecuritySettingsScreen(
                 viewModel = viewModel,
                 controller = syncBackupController
             )
+        }
+
+        // ==================== GROUP 0.5: یادآورها و اعلان‌ها ====================
+        CollapsibleSectionCard(
+            title = "یادآورها و اعلان‌ها",
+            icon = Icons.Default.NotificationsActive,
+            isExpanded = isRemindersSectionExpanded,
+            onToggle = { isRemindersSectionExpanded = !isRemindersSectionExpanded },
+            modifier = Modifier.testTag("settings_reminders_section")
+        ) {
+            // Item 1: Task Due Reminders Toggle (moved from security group; same tags & pref)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_task_reminders_row"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.NotificationsActive,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("یادآور وظایف", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(
+                            text = "اعلان زمان سررسید برای وظایف ساعت‌دار",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Switch(
+                    checked = isTaskRemindersEnabled,
+                    onCheckedChange = { viewModel.setTaskRemindersEnabled(it) },
+                    modifier = Modifier.testTag("settings_task_reminders_switch")
+                )
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.fillMaxWidth(),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
+
+            // Item 2: Battery Optimization Status & OEM Guide
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_battery_optimization_row"),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (isIgnoringBattery) Icons.Default.CheckCircle else Icons.Default.Warning,
+                        contentDescription = if (isIgnoringBattery) "بهینه‌سازی باتری غیرفعال است" else "نیاز به تنظیم باتری",
+                        tint = if (isIgnoringBattery) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "وضعیت بهینه‌سازی باتری",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            text = if (isIgnoringBattery) {
+                                "بهینه‌سازی باتری غیرفعال است"
+                            } else {
+                                "برای دریافت به‌موقع، بهینه‌سازی باتری را غیرفعال کنید"
+                            },
+                            fontSize = 11.sp,
+                            color = if (isIgnoringBattery) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            }
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            openSystemSettingsIntent(
+                                context = context,
+                                intent = ReminderReliabilityHelper.buildBatterySettingsIntent()
+                            )
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_battery_settings_button")
+                    ) {
+                        Text("تنظیمات باتری", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = { showBatteryHelpDialog = true },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_battery_help_button")
+                    ) {
+                        Text("راهنما", fontSize = 12.sp)
+                    }
+                }
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.fillMaxWidth(),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
+
+            // Item 3: App Notification Permission / Channel Status
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_notification_permission_row"),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (areNotificationsEnabled) Icons.Default.CheckCircle else Icons.Default.Warning,
+                        contentDescription = if (areNotificationsEnabled) "اعلان‌ها فعال است" else "اعلان‌ها غیرفعال است",
+                        tint = if (areNotificationsEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "وضعیت اعلان‌ها",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            text = if (areNotificationsEnabled) {
+                                "اعلان‌های برنامه فعال است"
+                            } else {
+                                "اعلان‌های برنامه غیرفعال است"
+                            },
+                            fontSize = 11.sp,
+                            color = if (areNotificationsEnabled) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            }
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        openSystemSettingsIntent(
+                            context = context,
+                            intent = ReminderReliabilityHelper.buildAppNotificationSettingsIntent(context)
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("settings_notification_settings_button")
+                ) {
+                    Text("تنظیمات اعلان‌ها", fontSize = 12.sp)
+                }
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.fillMaxWidth(),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
+
+            // Item 4: Send Test Notification
+            Button(
+                onClick = {
+                    val enabledNow = ReminderReliabilityHelper.areNotificationsEnabled(context)
+                    areNotificationsEnabled = enabledNow
+                    if (!enabledNow) {
+                        Toast.makeText(
+                            context,
+                            "ابتدا مجوز اعلان‌ها را در تنظیمات سیستم فعال کنید",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        openSystemSettingsIntent(
+                            context = context,
+                            intent = ReminderReliabilityHelper.buildAppNotificationSettingsIntent(context)
+                        )
+                    } else {
+                        val sent = TaskNotificationManager.sendTestNotification(context)
+                        Toast.makeText(
+                            context,
+                            if (sent) "اعلان آزمایشی ارسال شد" else "ارسال اعلان آزمایشی انجام نشد",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("settings_send_test_notification")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.NotificationsActive,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("ارسال اعلان آزمایشی", fontWeight = FontWeight.Bold)
+            }
         }
 
         // ==================== GROUP 1: ظاهر و تم ====================
@@ -860,48 +1104,6 @@ fun SecuritySettingsScreen(
                 }
             }
 
-            HorizontalDivider(
-                modifier = Modifier.fillMaxWidth(),
-                thickness = 1.dp,
-                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
-            )
-
-            // Item 6: Task Due Reminders Toggle
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("settings_task_reminders_row"),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.NotificationsActive,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("یادآور وظایف", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                        Text(
-                            text = "اعلان زمان سررسید برای وظایف ساعت‌دار",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.width(8.dp))
-
-                Switch(
-                    checked = isTaskRemindersEnabled,
-                    onCheckedChange = { viewModel.setTaskRemindersEnabled(it) },
-                    modifier = Modifier.testTag("settings_task_reminders_switch")
-                )
-            }
         }
 
         // ==================== GROUP 3: به‌روزرسانی و اطلاعات ====================
@@ -1129,8 +1331,85 @@ fun SecuritySettingsScreen(
         )
     }
 
+    if (showBatteryHelpDialog) {
+        val manufacturerGuide = ReminderReliabilityHelper.manufacturerHint()
+        val forceStopNote = ReminderReliabilityHelper.forceStopNote()
+        AlertDialog(
+            onDismissRequest = { showBatteryHelpDialog = false },
+            modifier = Modifier.testTag("battery_help_dialog"),
+            title = {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Text(
+                        text = "راهنمای دریافت به‌موقع یادآورها",
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            text = {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = manufacturerGuide,
+                            style = MaterialTheme.typography.bodyMedium,
+                            lineHeight = 20.sp
+                        )
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = forceStopNote,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                lineHeight = 18.sp,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Button(
+                        onClick = { showBatteryHelpDialog = false },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("بستن")
+                    }
+                }
+            }
+        )
+    }
+
     // Hoisted Sync & Backup Dialogs at Screen level
     SyncBackupDialogsHost(controller = syncBackupController)
+}
+
+private fun openSystemSettingsIntent(context: Context, intent: Intent) {
+    val prepared = Intent(intent).apply {
+        if (context !is android.app.Activity) {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+    try {
+        context.startActivity(prepared)
+    } catch (_: Throwable) {
+        val fallback = Intent(
+            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null)
+        ).apply {
+            if (context !is android.app.Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        runCatching { context.startActivity(fallback) }.onFailure {
+            Toast.makeText(context, "باز کردن تنظیمات سیستم امکان‌پذیر نشد", Toast.LENGTH_SHORT).show()
+        }
+    }
 }
 
 @Composable

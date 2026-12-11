@@ -571,11 +571,14 @@ class TaskBackupTest {
         assertTrue("Expected task list count in message: ${v4State.message}", v4State.message.contains("لیست وظیفه"))
         assertTrue("Expected task count in message: ${v4State.message}", v4State.message.contains("1 وظیفه"))
 
-        val workInfos = workManager.getWorkInfosForUniqueWork(
-            TaskReminderManager.uniqueWorkName("t-future-rem")
-        ).get()
-        assertEquals(1, workInfos.size)
-        assertEquals(WorkInfo.State.ENQUEUED, workInfos.first().state)
+        val alarmManager = application.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+        val shadowAlarmManager = Shadows.shadowOf(alarmManager)
+        val hasScheduledAlarm = shadowAlarmManager.scheduledAlarms.any { scheduled ->
+            val savedIntent = Shadows.shadowOf(scheduled.operation).savedIntent
+            savedIntent.action == TaskReminderManager.ACTION_TASK_DUE &&
+                savedIntent.getStringExtra(TaskReminderManager.EXTRA_TASK_ID) == "t-future-rem"
+        }
+        assertTrue(hasScheduledAlarm)
 
         // 2. Restore V3 backup with NO tasks -> success message MUST NOT mention task counts
         viewModel.resetSyncState()

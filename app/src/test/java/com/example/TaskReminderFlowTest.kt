@@ -124,6 +124,7 @@ class TaskReminderFlowTest {
         assertNotNull(channel)
         assertEquals(TaskNotificationManager.CHANNEL_NAME, channel.name.toString())
         assertEquals(NotificationManager.IMPORTANCE_HIGH, channel.importance)
+        assertNotNull(channel.sound)
 
         val posted = shadowNm.getNotification(TaskNotificationManager.notificationIdForTask(task.id))
         assertNotNull(posted)
@@ -206,8 +207,18 @@ class TaskReminderFlowTest {
         assertFalse(TaskReminderManager.isTaskNotified(application, pastTask.id))
     }
 
+    private fun hasScheduledAlarmForTask(taskId: String): Boolean {
+        val alarmManager = application.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+        val shadowAlarmManager = Shadows.shadowOf(alarmManager)
+        return shadowAlarmManager.scheduledAlarms.any { scheduled ->
+            val savedIntent = Shadows.shadowOf(scheduled.operation).savedIntent
+            savedIntent.action == TaskReminderManager.ACTION_TASK_DUE &&
+                savedIntent.getStringExtra(TaskReminderManager.EXTRA_TASK_ID) == taskId
+        }
+    }
+
     @Test
-    fun workManager_schedulesAndCancelsUniqueWork_onCreateCompleteUndoDeleteRestoreAndRecurring() =
+    fun alarmManager_schedulesAndCancelsExactAlarms_onCreateCompleteUndoDeleteRestoreAndRecurring() =
         runBlocking {
             val defaultList = viewModel.ensureDefaultTaskListInternal()
 
@@ -221,13 +232,14 @@ class TaskReminderFlowTest {
                     dueTimeMinutes = null
                 )
             )
+            assertFalse(hasScheduledAlarmForTask(dateOnly.id))
             assertTrue(
                 workManager.getWorkInfosForUniqueWork(TaskReminderManager.uniqueWorkName(dateOnly.id))
                     .get()
                     .isEmpty()
             )
 
-            // Future timed task schedules task_due_{id}
+            // Future timed task schedules exact AlarmManager alarm and NO one-time WorkManager job
             val futureTimed = viewModel.addOrUpdateTaskInternal(
                 TaskItem(
                     id = "task-future-timed",
@@ -237,40 +249,30 @@ class TaskReminderFlowTest {
                     dueTimeMinutes = 15 * 60
                 )
             )
-            val scheduledInfos = workManager
-                .getWorkInfosForUniqueWork(TaskReminderManager.uniqueWorkName(futureTimed.id))
-                .get()
-            assertTrue(scheduledInfos.any { it.state == WorkInfo.State.ENQUEUED })
+            assertTrue(hasScheduledAlarmForTask(futureTimed.id))
+            assertTrue(
+                workManager.getWorkInfosForUniqueWork(TaskReminderManager.uniqueWorkName(futureTimed.id))
+                    .get()
+                    .isEmpty()
+            )
 
-            // Completing cancels task_due_{id}
+            // Completing cancels exact alarm
             viewModel.toggleTaskCompletionInternal(futureTimed.id)
-            val afterCompleteInfos = workManager
-                .getWorkInfosForUniqueWork(TaskReminderManager.uniqueWorkName(futureTimed.id))
-                .get()
-            assertTrue(afterCompleteInfos.all { it.state == WorkInfo.State.CANCELLED || it.state.isFinished })
+            assertFalse(hasScheduledAlarmForTask(futureTimed.id))
 
-            // Undo completion on future task reschedules task_due_{id}
+            // Undo completion on future task reschedules exact alarm
             viewModel.toggleTaskCompletionInternal(futureTimed.id)
-            val afterUndoInfos = workManager
-                .getWorkInfosForUniqueWork(TaskReminderManager.uniqueWorkName(futureTimed.id))
-                .get()
-            assertTrue(afterUndoInfos.any { it.state == WorkInfo.State.ENQUEUED })
+            assertTrue(hasScheduledAlarmForTask(futureTimed.id))
 
             // Deleting cancels, restoring reschedules
             val snapshot = listOf(taskDao.getTaskById(futureTimed.id)!!)
             viewModel.deleteTaskWithSubtasksInternal(futureTimed.id)
-            val afterDeleteInfos = workManager
-                .getWorkInfosForUniqueWork(TaskReminderManager.uniqueWorkName(futureTimed.id))
-                .get()
-            assertTrue(afterDeleteInfos.all { it.state == WorkInfo.State.CANCELLED || it.state.isFinished })
+            assertFalse(hasScheduledAlarmForTask(futureTimed.id))
 
             viewModel.restoreTasksInternal(snapshot)
-            val afterRestoreInfos = workManager
-                .getWorkInfosForUniqueWork(TaskReminderManager.uniqueWorkName(futureTimed.id))
-                .get()
-            assertTrue(afterRestoreInfos.any { it.state == WorkInfo.State.ENQUEUED })
+            assertTrue(hasScheduledAlarmForTask(futureTimed.id))
 
-            // Recurring timed task completion cancels original and schedules next occurrence
+            // Recurring timed task completion cancels original alarm and schedules next occurrence
             val recurring = viewModel.addOrUpdateTaskInternal(
                 TaskItem(
                     id = "task-rec-timed",
@@ -281,31 +283,19 @@ class TaskReminderFlowTest {
                     recurrenceType = TaskItem.RECURRENCE_DAILY
                 )
             )
-            assertTrue(
-                workManager.getWorkInfosForUniqueWork(TaskReminderManager.uniqueWorkName(recurring.id))
-                    .get()
-                    .any { it.state == WorkInfo.State.ENQUEUED }
-            )
+            assertTrue(hasScheduledAlarmForTask(recurring.id))
 
             val (_, nextOccurrence) = viewModel.toggleTaskCompletionWithResultInternal(
                 taskId = recurring.id,
                 todayJalali = "1490/06/10"
             )!!
             assertNotNull(nextOccurrence)
-            assertTrue(
-                workManager.getWorkInfosForUniqueWork(TaskReminderManager.uniqueWorkName(recurring.id))
-                    .get()
-                    .all { it.state == WorkInfo.State.CANCELLED || it.state.isFinished }
-            )
-            assertTrue(
-                workManager.getWorkInfosForUniqueWork(
-                    TaskReminderManager.uniqueWorkName(nextOccurrence!!.id)
-                ).get().any { it.state == WorkInfo.State.ENQUEUED }
-            )
+            assertFalse(hasScheduledAlarmForTask(recurring.id))
+            assertTrue(hasScheduledAlarmForTask(nextOccurrence!!.id))
         }
 
     @Test
-    fun settingsToggle_disablesAndReEnablesWorkManagerAndNotifications_andUpdatesUiSwitch() =
+    fun settingsToggle_disablesAndReEnablesAlarmsAndNotifications_andUpdatesUiSwitch() =
         runBlocking {
             val defaultList = viewModel.ensureDefaultTaskListInternal()
             val futureTimed = viewModel.addOrUpdateTaskInternal(
@@ -319,32 +309,20 @@ class TaskReminderFlowTest {
             )
 
             assertTrue(TaskReminderManager.isRemindersEnabled(application))
-            assertTrue(
-                workManager.getWorkInfosForUniqueWork(TaskReminderManager.uniqueWorkName(futureTimed.id))
-                    .get()
-                    .any { it.state == WorkInfo.State.ENQUEUED }
-            )
+            assertTrue(hasScheduledAlarmForTask(futureTimed.id))
 
-            // Disable reminders -> cancels scheduled work & suppresses notifications
+            // Disable reminders -> cancels scheduled alarm & suppresses notifications
             viewModel.setTaskRemindersEnabledInternal(false)
             assertFalse(TaskReminderManager.isRemindersEnabled(application))
-            assertTrue(
-                workManager.getWorkInfosForUniqueWork(TaskReminderManager.uniqueWorkName(futureTimed.id))
-                    .get()
-                    .all { it.state == WorkInfo.State.CANCELLED || it.state.isFinished }
-            )
+            assertFalse(hasScheduledAlarmForTask(futureTimed.id))
             assertFalse(
                 TaskNotificationManager.sendTaskDueNotification(application, futureTimed, defaultList.name)
             )
 
-            // Re-enable reminders -> reschedules future timed work
+            // Re-enable reminders -> reschedules future timed alarm
             viewModel.setTaskRemindersEnabledInternal(true)
             assertTrue(TaskReminderManager.isRemindersEnabled(application))
-            assertTrue(
-                workManager.getWorkInfosForUniqueWork(TaskReminderManager.uniqueWorkName(futureTimed.id))
-                    .get()
-                    .any { it.state == WorkInfo.State.ENQUEUED }
-            )
+            assertTrue(hasScheduledAlarmForTask(futureTimed.id))
 
             // Verify settings UI row inside SecuritySettingsScreen
             composeTestRule.setContent {
@@ -355,7 +333,7 @@ class TaskReminderFlowTest {
                 }
             }
 
-            composeTestRule.onNodeWithText("امنیت و احراز هویت").performScrollTo().performClick()
+            composeTestRule.onNodeWithTag("settings_reminders_section").performScrollTo().assertIsDisplayed()
             composeTestRule.waitForIdle()
 
             composeTestRule.onNodeWithTag("settings_task_reminders_row").performScrollTo().assertIsDisplayed()

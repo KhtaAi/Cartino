@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -18,12 +20,14 @@ import java.util.Locale
 
 object TaskNotificationManager {
 
-    const val CHANNEL_ID = "cartino_task_due_channel"
+    const val LEGACY_CHANNEL_ID = "cartino_task_due_channel"
+    const val CHANNEL_ID = "task_due_reminders_v2"
     const val CHANNEL_NAME = "یادآور وظایف"
     const val EXTRA_FROM_TASK_NOTIFICATION = "from_task_notification"
     const val EXTRA_TASK_ID = "notification_task_id"
 
     private const val NOTIFICATION_ID_OFFSET = 10_000
+    const val TEST_NOTIFICATION_ID = 9_001
 
     fun notificationIdForTask(taskId: String): Int {
         return (taskId.hashCode() and 0x00FFFFFF) + NOTIFICATION_ID_OFFSET
@@ -31,16 +35,31 @@ object TaskNotificationManager {
 
     fun createNotificationChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val notificationManager =
+                context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    ?: return
+
+            // Remove legacy channel so system notification settings do not show duplicates
+            runCatching {
+                notificationManager.deleteNotificationChannel(LEGACY_CHANNEL_ID)
+            }
+
+            val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val audioAttributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 CHANNEL_NAME,
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = "اعلان‌های یادآوری زمان سررسید وظایف"
+                setSound(soundUri, audioAttributes)
+                enableVibration(true)
             }
-            val notificationManager =
-                context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            notificationManager?.createNotificationChannel(channel)
+            notificationManager.createNotificationChannel(channel)
         }
     }
 
@@ -104,6 +123,7 @@ object TaskNotificationManager {
             )
 
             val bodyText = formatTaskNotificationBody(task, listName)
+            val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
 
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(context.applicationInfo.icon)
@@ -114,6 +134,8 @@ object TaskNotificationManager {
                 .setContentIntent(pendingIntent)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setSound(soundUri)
+                .setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
 
             managerCompat.notify(notificationId, builder.build())
             true
@@ -127,6 +149,50 @@ object TaskNotificationManager {
         if (taskId.isBlank()) return
         runCatching {
             NotificationManagerCompat.from(context).cancel(notificationIdForTask(taskId))
+        }
+    }
+
+    fun sendTestNotification(context: Context): Boolean {
+        if (!ReminderReliabilityHelper.areNotificationsEnabled(context)) {
+            return false
+        }
+
+        return try {
+            createNotificationChannel(context)
+
+            val intent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(EXTRA_FROM_TASK_NOTIFICATION, true)
+            }
+
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                TEST_NOTIFICATION_ID,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val title = "اعلان آزمایشی Cartino"
+            val bodyText = "اگر این اعلان را با صدا می‌بینید، یادآورها درست کار می‌کنند"
+            val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+
+            val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(context.applicationInfo.icon)
+                .setContentTitle(title)
+                .setContentText(bodyText)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setSound(soundUri)
+                .setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
+
+            NotificationManagerCompat.from(context).notify(TEST_NOTIFICATION_ID, builder.build())
+            true
+        } catch (e: Throwable) {
+            SyncLogger.log("TASK_NOTIF", "خطا در ارسال اعلان آزمایشی: ${e.message}")
+            false
         }
     }
 }

@@ -533,6 +533,7 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 ensureDefaultTaskListInternal()
+                TaskReminderManager.rescheduleAllFutureAlarms(getApplication())
                 runTaskRemindersCatchupAndRescheduleInternal()
             } catch (e: Throwable) {
                 SyncLogger.log("TASKS", "خطا در آماده‌سازی اولیه وظایف: ${e.message}")
@@ -638,6 +639,7 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
             val allTaskIds = taskMutationMutex.withLock { taskDao.getAllTasksList().map { it.id } }
             TaskReminderManager.cancelAllTaskReminders(app, allTaskIds)
         } else {
+            TaskReminderManager.rescheduleAllFutureAlarms(app)
             runTaskRemindersCatchupAndRescheduleInternal()
         }
     }

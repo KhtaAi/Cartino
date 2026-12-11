@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.example.data.local.CartinoDatabase
-import com.example.data.model.TaskList
 
 class TaskDueWorker(
     appContext: Context,
@@ -17,33 +16,14 @@ class TaskDueWorker(
                 return Result.success()
             }
 
-            val db = CartinoDatabase.getDatabase(applicationContext)
-            val taskDao = db.taskDao()
             val targetTaskId = inputData.getString(KEY_TASK_ID)?.takeIf { it.isNotBlank() }
 
             if (targetTaskId != null) {
-                val task = taskDao.getTaskById(targetTaskId)
-                if (task == null ||
-                    task.isCompleted ||
-                    task.isSubtask ||
-                    task.dueTimeMinutes == null ||
-                    task.dueTimeMinutes !in 0..1439 ||
-                    TaskReminderManager.isTaskNotified(applicationContext, task.id)
-                ) {
-                    return Result.success()
-                }
-
-                val listName = taskDao.getTaskListById(task.listId)?.name ?: TaskList.DEFAULT_NAME
-                val sent = TaskNotificationManager.sendTaskDueNotification(
-                    context = applicationContext,
-                    task = task,
-                    listName = listName
-                )
-                if (sent) {
-                    TaskReminderManager.markTaskNotified(applicationContext, task.id)
-                }
+                // Legacy fallback path for any pre-migration one-time work
+                TaskReminderManager.handleAlarmFire(applicationContext, targetTaskId)
                 Result.success()
             } else {
+                val taskDao = CartinoDatabase.getDatabase(applicationContext).taskDao()
                 val tasks = taskDao.getAllTasksList()
                 val listsById = taskDao.getAllTaskListsList().associate { it.id to it.name }
                 TaskReminderManager.runCatchupAndReschedule(
