@@ -96,10 +96,15 @@ import com.example.ui.components.AddEditTaskDialog
 import com.example.ui.components.MoveTaskToListDialog
 import com.example.ui.components.SelectParentTaskDialog
 import com.example.ui.components.TaskItemRow
+import com.example.ui.components.TaskSnoozeDialog
+import com.example.ui.components.formatSnoozeSnackbarMessage
 import com.example.ui.theme.VazirmatnFontFamily
 import com.example.util.JalaliCalendarHelper
+import com.example.util.TaskSnoozeManager
 import com.example.util.TextPreprocessor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Calendar
 import java.util.Locale
 
@@ -191,7 +196,25 @@ fun TasksScreen(
     val tasks by viewModel.allTasks.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val sortModePref by viewModel.tasksSortMode.collectAsState()
+    val activeTaskListId by viewModel.activeTaskListId.collectAsState()
+    val snoozeQuickOptions by viewModel.taskSnoozeQuickOptions.collectAsState()
+    val pendingSnoozeTaskId by viewModel.pendingSnoozeTaskId.collectAsState()
+    var snoozeTargetTask by remember { mutableStateOf<TaskItem?>(null) }
     var pendingSnackbarEvent by remember { mutableStateOf<Pair<Long, String>?>(null) }
+    val coroutineScope = rememberCoroutineScope()
+
+    LaunchedEffect(pendingSnoozeTaskId) {
+        val taskId = pendingSnoozeTaskId ?: return@LaunchedEffect
+        val resolved = viewModel.resolveTaskForSnooze(taskId)
+        viewModel.consumePendingSnooze()
+        if (resolved == null) {
+            withContext(Dispatchers.Main) {
+                Toast.makeText(context, "وظیفه دیگر در دسترس نیست", Toast.LENGTH_SHORT).show()
+            }
+        } else if (!resolved.isCompleted && !resolved.isSubtask) {
+            snoozeTargetTask = resolved
+        }
+    }
 
     TasksScreenContent(
         taskLists = taskLists,
@@ -200,6 +223,59 @@ fun TasksScreen(
         onSearchQueryChange = { viewModel.updateSearchQuery(it) },
         sortMode = TaskSortMode.fromPref(sortModePref),
         onSortModeChange = { mode -> viewModel.setTasksSortMode(mode.prefValue) },
+        activeListId = activeTaskListId,
+        onActiveListChange = { listId -> viewModel.setActiveTaskList(listId) },
+        snoozeTargetTask = snoozeTargetTask,
+        onSnoozeTargetTaskChange = { snoozeTargetTask = it },
+        snoozeQuickOptions = snoozeQuickOptions,
+        onSnoozeByMinutes = { task, minutes ->
+            val callTimeMillis = System.currentTimeMillis()
+            snoozeTargetTask = null
+            viewModel.snoozeTaskByMinutes(
+                taskId = task.id,
+                minutes = minutes,
+                onSuccess = { snoozed ->
+                    if (snoozed) {
+                        coroutineScope.launch {
+                            val fresh = viewModel.resolveTaskForSnooze(task.id)
+                            val fallback = TaskSnoozeManager.computeSnoozeTarget(callTimeMillis, minutes)
+                            val targetDate = fresh?.dueDateJalali?.takeIf { it.isNotBlank() }
+                                ?: fallback.dueDateJalali
+                            val targetMins = fresh?.dueTimeMinutes ?: fallback.dueTimeMinutes
+                            pendingSnackbarEvent = System.nanoTime() to
+                                formatSnoozeSnackbarMessage(targetDate, targetMins)
+                        }
+                    }
+                },
+                onError = { err -> Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
+            )
+        },
+        onSnoozeTo = { task, jalaliDate, timeMinutes ->
+            snoozeTargetTask = null
+            viewModel.snoozeTaskTo(
+                taskId = task.id,
+                jalaliDate = jalaliDate,
+                timeMinutes = timeMinutes,
+                onSuccess = { snoozed ->
+                    if (snoozed) {
+                        pendingSnackbarEvent = System.nanoTime() to
+                            formatSnoozeSnackbarMessage(jalaliDate, timeMinutes)
+                    }
+                },
+                onError = { err -> Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
+            )
+        },
+        onSnoozeMarkDone = { task ->
+            snoozeTargetTask = null
+            viewModel.toggleTaskCompletion(
+                taskId = task.id,
+                onError = { err -> Toast.makeText(context, err, Toast.LENGTH_SHORT).show() },
+                onNextOccurrenceCreated = { nextTask ->
+                    pendingSnackbarEvent = System.nanoTime() to
+                        "انجام شد؛ سررسید بعدی: \u2068${nextTask.dueDateJalali}\u2069"
+                }
+            )
+        },
         onToggleComplete = { task ->
             viewModel.toggleTaskCompletion(
                 taskId = task.id,
@@ -229,8 +305,14 @@ fun TasksScreen(
             )
         },
         onSaveTaskList = { list ->
+            val isNewList = taskLists.none { it.id == list.id }
             viewModel.addOrUpdateTaskList(
                 taskList = list,
+                onSuccess = { saved ->
+                    if (isNewList) {
+                        viewModel.setActiveTaskList(saved.id)
+                    }
+                },
                 onError = { err -> Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
             )
         },
@@ -292,7 +374,15 @@ internal fun TasksScreenContent(
     onSetTaskParent: (TaskItem, String?) -> Unit = { _, _ -> },
     onReorderTasks: (String, String?, List<String>) -> Unit = { _, _, _ -> },
     snackbarEvent: Pair<Long, String>? = null,
-    onSnackbarEventConsumed: () -> Unit = {}
+    onSnackbarEventConsumed: () -> Unit = {},
+    activeListId: String? = null,
+    onActiveListChange: (String?) -> Unit = {},
+    snoozeTargetTask: TaskItem? = null,
+    onSnoozeTargetTaskChange: (TaskItem?) -> Unit = {},
+    snoozeQuickOptions: List<Int> = TaskSnoozeManager.DEFAULT_QUICK_OPTIONS,
+    onSnoozeByMinutes: (TaskItem, Int) -> Unit = { _, _ -> },
+    onSnoozeTo: (TaskItem, String, Int) -> Unit = { _, _, _ -> },
+    onSnoozeMarkDone: (TaskItem) -> Unit = { onToggleComplete(it) }
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
@@ -307,22 +397,18 @@ internal fun TasksScreenContent(
         onSnackbarEventConsumed()
     }
 
-    var selectedListId by rememberSaveable { mutableStateOf<String?>(null) }
-    var isCompletedExpanded by rememberSaveable { mutableStateOf(false) }
-    val mainListState = rememberLazyListState()
+    var selectedListId by rememberSaveable { mutableStateOf(activeListId) }
+    LaunchedEffect(activeListId) {
+        selectedListId = activeListId
+    }
 
     val resolvedCurrentList = remember(taskLists, selectedListId) {
         taskLists.find { it.id == selectedListId }
-            ?: taskLists.firstOrNull { it.name == TaskList.DEFAULT_NAME }
             ?: taskLists.firstOrNull()
     }
 
-    LaunchedEffect(taskLists, resolvedCurrentList?.id) {
-        val currentId = resolvedCurrentList?.id
-        if (currentId != null && selectedListId != currentId) {
-            selectedListId = currentId
-        }
-    }
+    var isCompletedExpanded by rememberSaveable(resolvedCurrentList?.id) { mutableStateOf(false) }
+    val mainListState = rememberLazyListState()
 
     LaunchedEffect(sortMode, resolvedCurrentList?.id) {
         mainListState.scrollToItem(0)
@@ -922,6 +1008,9 @@ internal fun TasksScreenContent(
                                     { onSetTaskParent(task, null) }
                                 } else null,
                                 onMoveToList = { moveTargetTask = task },
+                                onSnooze = if (!task.isSubtask && !task.isCompleted) {
+                                    { onSnoozeTargetTaskChange(task) }
+                                } else null,
                                 onMoveUp = {},
                                 canMoveUp = false,
                                 onMoveDown = {},
@@ -1052,6 +1141,7 @@ internal fun TasksScreenContent(
                                             { indentTargetTask = parentTask }
                                         } else null,
                                         onMoveToList = { moveTargetTask = parentTask },
+                                        onSnooze = { onSnoozeTargetTaskChange(parentTask) },
                                         onMoveUp = {
                                             swapAndReorder(
                                                 listId = parentTask.listId,
@@ -1313,6 +1403,7 @@ internal fun TasksScreenContent(
                                 .clip(RoundedCornerShape(14.dp))
                                 .clickable {
                                     selectedListId = list.id
+                                    onActiveListChange(list.id)
                                     showListSwitcherSheet = false
                                 }
                                 .testTag("task_list_sheet_item_${list.id}")
@@ -1594,8 +1685,13 @@ internal fun TasksScreenContent(
                 Button(
                     onClick = {
                         val deleting = target
+                        val wasActive = deleting.id == resolvedCurrentList?.id
                         listToDelete = null
                         showListSwitcherSheet = false
+                        if (wasActive) {
+                            selectedListId = null
+                            onActiveListChange(null)
+                        }
                         onDeleteTaskListCascade(deleting)
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -1703,5 +1799,21 @@ internal fun TasksScreenContent(
                 handleDeleteWithUndo(sub)
             }
         )
+    }
+
+    snoozeTargetTask?.let { target ->
+        val liveTarget = taskById[target.id] ?: target
+        if (!liveTarget.isCompleted && !liveTarget.isSubtask) {
+            TaskSnoozeDialog(
+                task = liveTarget,
+                quickOptions = snoozeQuickOptions,
+                onSnoozeByMinutes = { minutes -> onSnoozeByMinutes(liveTarget, minutes) },
+                onSnoozeTo = { jalaliDate, timeMinutes ->
+                    onSnoozeTo(liveTarget, jalaliDate, timeMinutes)
+                },
+                onMarkDone = { onSnoozeMarkDone(liveTarget) },
+                onDismiss = { onSnoozeTargetTaskChange(null) }
+            )
+        }
     }
 }

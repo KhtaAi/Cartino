@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SettingsBrightness
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Snooze
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -67,6 +68,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -91,6 +93,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -101,9 +104,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.example.ui.CartinoViewModel
+import com.example.ui.theme.VazirmatnFontFamily
 import com.example.util.ReminderReliabilityHelper
 import com.example.util.SecurityManager
 import com.example.util.TaskNotificationManager
+import com.example.util.TaskSnoozeManager
+import com.example.util.TextPreprocessor
 import com.example.util.findActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -135,6 +141,7 @@ fun SecuritySettingsScreen(
     val clipboardAutoClearSeconds by viewModel.clipboardAutoClearSeconds.collectAsState()
     val isTotpEnabled by viewModel.isTotpEnabled.collectAsState()
     val isTaskRemindersEnabled by viewModel.taskRemindersEnabled.collectAsState()
+    val snoozeQuickOptions by viewModel.taskSnoozeQuickOptions.collectAsState()
     val appThemeMode by viewModel.appThemeMode.collectAsState()
     val appAccentPalette by viewModel.appAccentPalette.collectAsState()
     val masterPassword by viewModel.masterEncryptionPassword.collectAsState()
@@ -181,6 +188,7 @@ fun SecuritySettingsScreen(
     var showTotpSetupDialog by remember { mutableStateOf(false) }
     var showTotpDisableConfirmDialog by remember { mutableStateOf(false) }
     var showBatteryHelpDialog by remember { mutableStateOf(false) }
+    var showEditSnoozeOptionsDialog by remember { mutableStateOf(false) }
 
     var isIgnoringBattery by remember(context) {
         mutableStateOf(ReminderReliabilityHelper.isIgnoringBatteryOptimizations(context))
@@ -445,6 +453,54 @@ fun SecuritySettingsScreen(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("ارسال اعلان آزمایشی", fontWeight = FontWeight.Bold)
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.fillMaxWidth(),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
+
+            // Item 5: Quick Snooze Options
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_snooze_quick_options_row"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Snooze,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("گزینه‌های سریع تعویق", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(
+                            text = snoozeQuickOptions.joinToString(" • ") {
+                                TaskSnoozeManager.formatSnoozeDurationLabel(it)
+                            },
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                OutlinedButton(
+                    onClick = { showEditSnoozeOptionsDialog = true },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("settings_snooze_quick_options_edit")
+                ) {
+                    Text("ویرایش", fontSize = 12.sp)
+                }
             }
         }
 
@@ -1385,8 +1441,131 @@ fun SecuritySettingsScreen(
         )
     }
 
+    if (showEditSnoozeOptionsDialog) {
+        var csvInput by remember(showEditSnoozeOptionsDialog) {
+            mutableStateOf(snoozeQuickOptions.joinToString(", "))
+        }
+        val (parsedOptions, validationError) = validateSnoozeQuickOptionsCsv(csvInput)
+
+        AlertDialog(
+            onDismissRequest = { showEditSnoozeOptionsDialog = false },
+            title = {
+                CompositionLocalProvider(
+                    LocalLayoutDirection provides LayoutDirection.Rtl,
+                    LocalTextStyle provides TextStyle(fontFamily = VazirmatnFontFamily)
+                ) {
+                    Text(
+                        text = "گزینه‌های سریع تعویق",
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            text = {
+                CompositionLocalProvider(
+                    LocalLayoutDirection provides LayoutDirection.Rtl,
+                    LocalTextStyle provides TextStyle(fontFamily = VazirmatnFontFamily)
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "دقیقه‌های دلخواه را با کاما (,) جدا کنید (۱ تا ۱۰۰۸۰، یکتا، حداکثر ۶ گزینه):",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            OutlinedTextField(
+                                value = csvInput,
+                                onValueChange = { csvInput = it },
+                                placeholder = { Text("5, 15, 30, 60") },
+                                singleLine = true,
+                                isError = validationError != null,
+                                supportingText = validationError?.let { msg ->
+                                    {
+                                        Text(
+                                            text = msg,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("snooze_options_input")
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                CompositionLocalProvider(
+                    LocalLayoutDirection provides LayoutDirection.Rtl,
+                    LocalTextStyle provides TextStyle(fontFamily = VazirmatnFontFamily)
+                ) {
+                    Button(
+                        onClick = {
+                            if (parsedOptions != null && validationError == null) {
+                                viewModel.setTaskSnoozeQuickOptions(parsedOptions)
+                                showEditSnoozeOptionsDialog = false
+                            }
+                        },
+                        enabled = parsedOptions != null && validationError == null,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("snooze_options_save")
+                    ) {
+                        Text("ذخیره", fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            dismissButton = {
+                CompositionLocalProvider(
+                    LocalLayoutDirection provides LayoutDirection.Rtl,
+                    LocalTextStyle provides TextStyle(fontFamily = VazirmatnFontFamily)
+                ) {
+                    TextButton(
+                        onClick = { showEditSnoozeOptionsDialog = false },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("انصراف")
+                    }
+                }
+            }
+        )
+    }
+
     // Hoisted Sync & Backup Dialogs at Screen level
     SyncBackupDialogsHost(controller = syncBackupController)
+}
+
+internal fun validateSnoozeQuickOptionsCsv(raw: String): Pair<List<Int>?, String?> {
+    if (raw.isBlank()) {
+        return null to "حداقل یک گزینه وارد کنید"
+    }
+    val normalized = TextPreprocessor.convertPersianArabicDigitsToEnglish(raw)
+    val tokens = normalized.split(",").map { it.trim() }
+    if (tokens.any { it.isEmpty() }) {
+        return null to "فرمت CSV نامعتبر است (مثال: 5, 15, 30, 60)"
+    }
+    val parsed = ArrayList<Int>(tokens.size)
+    for (token in tokens) {
+        val value = token.toIntOrNull()
+            ?: return null to "فقط اعداد صحیح با کاما (,) مجاز هستند"
+        if (value !in TaskSnoozeManager.MIN_SNOOZE_MINUTES..TaskSnoozeManager.MAX_SNOOZE_MINUTES) {
+            return null to "هر عدد باید بین 1 تا 10080 دقیقه باشد"
+        }
+        parsed.add(value)
+    }
+    if (parsed.distinct().size != parsed.size) {
+        return null to "اعداد تکراری مجاز نیستند"
+    }
+    if (parsed.size > TaskSnoozeManager.MAX_QUICK_OPTIONS_COUNT) {
+        return null to "حداکثر 6 گزینه قابل تعریف است"
+    }
+    return parsed to null
 }
 
 private fun openSystemSettingsIntent(context: Context, intent: Intent) {

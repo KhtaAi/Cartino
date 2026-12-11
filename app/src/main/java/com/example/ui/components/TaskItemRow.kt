@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NorthWest
 import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.Snooze
 import androidx.compose.material.icons.filled.SubdirectoryArrowLeft
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -132,6 +133,7 @@ fun TaskItemRow(
     onIndentToSubtask: (() -> Unit)? = null,
     onPromoteToTopLevel: (() -> Unit)? = null,
     onMoveToList: (() -> Unit)? = null,
+    onSnooze: (() -> Unit)? = null,
     onMoveUp: (() -> Unit)? = null,
     canMoveUp: Boolean = false,
     onMoveDown: (() -> Unit)? = null,
@@ -516,6 +518,24 @@ fun TaskItemRow(
                             },
                             modifier = Modifier.testTag("task_edit_${task.id}")
                         )
+
+                        if (!isSubtaskRow && !task.isSubtask && !task.isCompleted && onSnooze != null) {
+                            DropdownMenuItem(
+                                text = { Text("به تعویق انداختن…") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Snooze,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurface
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onSnooze()
+                                },
+                                modifier = Modifier.testTag("task_snooze_${task.id}")
+                            )
+                        }
 
                         if (isSubtaskRow || task.isSubtask) {
                             if (onPromoteToTopLevel != null) {

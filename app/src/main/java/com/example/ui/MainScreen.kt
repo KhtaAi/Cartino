@@ -122,7 +122,9 @@ enum class FeaturesSubScreen(val titleFa: String) {
 fun MainScreen(
     viewModel: CartinoViewModel,
     openTasksTabRequest: Boolean = false,
-    onTasksTabRequestHandled: () -> Unit = {}
+    onTasksTabRequestHandled: () -> Unit = {},
+    pendingSnoozeTaskIdRequest: String? = null,
+    onSnoozeTaskIdRequestHandled: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var currentTab by remember { mutableStateOf(CartinoTab.CARDS) }
@@ -212,8 +214,8 @@ fun MainScreen(
         }
     }
 
-    // Handle Task Due Notification deep-link -> open Tasks tab after unlock
-    LaunchedEffect(isUnlocked, openTasksTabRequest) {
+    // Handle Task Due Notification deep-link -> open Tasks tab & optional Snooze dialog after unlock
+    LaunchedEffect(isUnlocked, openTasksTabRequest, pendingSnoozeTaskIdRequest) {
         if (isUnlocked) {
             val activity = context.findActivity()
             val intent = activity?.intent
@@ -221,11 +223,22 @@ fun MainScreen(
                 TaskNotificationManager.EXTRA_FROM_TASK_NOTIFICATION,
                 false
             ) == true
-            if (openTasksTabRequest || hasTaskNotifExtra) {
+            val intentSnoozeTaskId = intent?.getStringExtra(
+                TaskNotificationManager.EXTRA_SNOOZE_TASK_ID
+            )?.takeIf { it.isNotBlank() }
+            val effectiveSnoozeTaskId = pendingSnoozeTaskIdRequest?.takeIf { it.isNotBlank() }
+                ?: intentSnoozeTaskId
+
+            if (openTasksTabRequest || hasTaskNotifExtra || effectiveSnoozeTaskId != null) {
                 currentTab = CartinoTab.TASKS
+                if (effectiveSnoozeTaskId != null) {
+                    viewModel.requestSnoozeFromNotification(effectiveSnoozeTaskId)
+                }
                 intent?.removeExtra(TaskNotificationManager.EXTRA_FROM_TASK_NOTIFICATION)
                 intent?.removeExtra(TaskNotificationManager.EXTRA_TASK_ID)
+                intent?.removeExtra(TaskNotificationManager.EXTRA_SNOOZE_TASK_ID)
                 onTasksTabRequestHandled()
+                onSnoozeTaskIdRequestHandled()
             }
         }
     }

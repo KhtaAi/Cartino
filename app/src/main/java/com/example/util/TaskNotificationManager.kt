@@ -25,6 +25,7 @@ object TaskNotificationManager {
     const val CHANNEL_NAME = "یادآور وظایف"
     const val EXTRA_FROM_TASK_NOTIFICATION = "from_task_notification"
     const val EXTRA_TASK_ID = "notification_task_id"
+    const val EXTRA_SNOOZE_TASK_ID = "snooze_task_id"
 
     private const val NOTIFICATION_ID_OFFSET = 10_000
     const val TEST_NOTIFICATION_ID = 9_001
@@ -113,6 +114,7 @@ object TaskNotificationManager {
                 flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra(EXTRA_FROM_TASK_NOTIFICATION, true)
                 putExtra(EXTRA_TASK_ID, task.id)
+                putExtra(EXTRA_SNOOZE_TASK_ID, task.id)
             }
 
             val pendingIntent = PendingIntent.getActivity(
@@ -136,6 +138,26 @@ object TaskNotificationManager {
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
                 .setSound(soundUri)
                 .setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
+
+            TaskSnoozeManager.getQuickOptions(context)
+                .take(TaskSnoozeManager.MAX_NOTIFICATION_ACTIONS)
+                .forEach { minutes ->
+                    val actionIntent = TaskSnoozeManager.buildSnoozePendingIntent(
+                        context = context,
+                        taskId = task.id,
+                        minutes = minutes
+                    )
+                    if (actionIntent != null) {
+                        val actionLabel = TaskSnoozeManager.formatSnoozeDurationLabel(minutes)
+                        builder.addAction(
+                            NotificationCompat.Action.Builder(
+                                android.R.drawable.ic_popup_reminder,
+                                actionLabel,
+                                actionIntent
+                            ).build()
+                        )
+                    }
+                }
 
             managerCompat.notify(notificationId, builder.build())
             true

@@ -31,6 +31,7 @@ import com.example.util.ParsedCardData
 import com.example.util.SyncLogger
 import com.example.util.TaskRecurrenceManager
 import com.example.util.TaskReminderManager
+import com.example.util.TaskSnoozeManager
 import com.example.util.TotpManager
 import com.example.util.DomainUtils
 import com.example.util.VaultArchiveGroupMetadata
@@ -130,6 +131,8 @@ data class VaultImportArchiveReport(
     val replacedFiles: Int,
     val renamedFiles: Int
 )
+
+internal const val PREF_TASKS_ACTIVE_LIST_ID = "tasks_active_list_id"
 
 class CartinoViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -284,6 +287,12 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
 
     val allTaskLists: StateFlow<List<TaskList>> = taskDao.getAllTaskLists()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val initialActiveTaskListId: String? =
+        plainPrefs.getString(PREF_TASKS_ACTIVE_LIST_ID, null)?.takeIf { it.isNotBlank() }
+
+    private val _activeTaskListId = MutableStateFlow(initialActiveTaskListId)
+    val activeTaskListId: StateFlow<String?> = _activeTaskListId.asStateFlow()
 
     val allTasks: StateFlow<List<TaskItem>> = combine(
         taskDao.getAllTaskLists(),
@@ -533,6 +542,7 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 ensureDefaultTaskListInternal()
+                validateInitialActiveTaskListInternal()
                 TaskReminderManager.rescheduleAllFutureAlarms(getApplication())
                 runTaskRemindersCatchupAndRescheduleInternal()
             } catch (e: Throwable) {
@@ -656,6 +666,33 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
             }
         }
     }
+
+    private val _taskSnoozeQuickOptions = MutableStateFlow(
+        TaskSnoozeManager.getQuickOptions(application)
+    )
+    val taskSnoozeQuickOptions: StateFlow<List<Int>> = _taskSnoozeQuickOptions.asStateFlow()
+
+    fun setTaskSnoozeQuickOptions(options: List<Int>) {
+        val saved = TaskSnoozeManager.setQuickOptions(getApplication(), options)
+        _taskSnoozeQuickOptions.value = saved
+    }
+
+    private val _pendingSnoozeTaskId = MutableStateFlow<String?>(null)
+    val pendingSnoozeTaskId: StateFlow<String?> = _pendingSnoozeTaskId.asStateFlow()
+
+    fun requestSnoozeFromNotification(taskId: String?) {
+        val normalized = taskId?.trim()?.takeIf { it.isNotBlank() } ?: return
+        _pendingSnoozeTaskId.value = normalized
+    }
+
+    fun consumePendingSnooze() {
+        _pendingSnoozeTaskId.value = null
+    }
+
+    internal suspend fun resolveTaskForSnooze(taskId: String): TaskItem? =
+        withContext(Dispatchers.IO) {
+            taskDao.getTaskById(taskId)
+        }
 
     internal suspend fun runTaskRemindersCatchupAndRescheduleInternal(
         nowMillis: Long = System.currentTimeMillis()
@@ -3137,6 +3174,45 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         taskDao.ensureDefaultTaskList(TaskList.DEFAULT_NAME)
     }
 
+    internal suspend fun validateInitialActiveTaskListInternal() {
+        val candidateId = initialActiveTaskListId ?: return
+        val exists = taskMutationMutex.withLock {
+            taskDao.getTaskListById(candidateId) != null
+        }
+        if (!exists && _activeTaskListId.value == candidateId) {
+            _activeTaskListId.value = null
+            plainPrefs.edit().remove(PREF_TASKS_ACTIVE_LIST_ID).apply()
+        }
+    }
+
+    fun setActiveTaskList(listId: String?) {
+        val normalizedId = listId?.trim()?.takeIf { it.isNotBlank() }
+        if (normalizedId == null) {
+            _activeTaskListId.value = null
+            viewModelScope.launch(Dispatchers.IO) {
+                plainPrefs.edit().remove(PREF_TASKS_ACTIVE_LIST_ID).apply()
+            }
+            return
+        }
+
+        val knownInFlow = allTaskLists.value.any { it.id == normalizedId }
+        if (knownInFlow) {
+            _activeTaskListId.value = normalizedId
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val exists = knownInFlow || taskMutationMutex.withLock {
+                taskDao.getTaskListById(normalizedId) != null
+            }
+            if (exists) {
+                _activeTaskListId.value = normalizedId
+                plainPrefs.edit().putString(PREF_TASKS_ACTIVE_LIST_ID, normalizedId).apply()
+            } else {
+                _activeTaskListId.value = null
+                plainPrefs.edit().remove(PREF_TASKS_ACTIVE_LIST_ID).apply()
+            }
+        }
+    }
+
     internal suspend fun addOrUpdateTaskListInternal(taskList: TaskList): TaskList = taskMutationMutex.withLock {
         val trimmedName = taskList.name.trim()
         require(trimmedName.isNotEmpty()) { "نام لیست وظایف نمی‌تواند خالی باشد" }
@@ -3215,6 +3291,10 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         val listTasks = taskDao.getTasksListByListId(listId)
         val deleted = taskDao.deleteTaskListCascadeAndEnsureDefault(listId, TaskList.DEFAULT_NAME)
         if (deleted) {
+            if (_activeTaskListId.value == listId) {
+                _activeTaskListId.value = null
+                plainPrefs.edit().remove(PREF_TASKS_ACTIVE_LIST_ID).apply()
+            }
             val app = getApplication<Application>()
             listTasks.forEach { item ->
                 TaskReminderManager.cancelTaskReminder(app, item.id)
@@ -3797,6 +3877,74 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
                 withContext(Dispatchers.Main) { onSuccess(restored) }
             } catch (e: Throwable) {
                 val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در بازگردانی وظیفه"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    internal suspend fun snoozeTaskByMinutesInternal(
+        taskId: String,
+        minutes: Int,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean = taskMutationMutex.withLock {
+        val target = TaskSnoozeManager.computeSnoozeTarget(
+            nowMillis = nowMillis,
+            minutes = minutes
+        )
+        TaskSnoozeManager.handleSnooze(
+            context = getApplication(),
+            taskId = taskId,
+            targetJalaliDate = target.dueDateJalali,
+            targetTimeMinutes = target.dueTimeMinutes,
+            nowMillis = nowMillis
+        )
+    }
+
+    fun snoozeTaskByMinutes(
+        taskId: String,
+        minutes: Int,
+        onSuccess: (Boolean) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val snoozed = snoozeTaskByMinutesInternal(taskId, minutes)
+                withContext(Dispatchers.Main) { onSuccess(snoozed) }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در به تعویق انداختن وظیفه"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    internal suspend fun snoozeTaskToInternal(
+        taskId: String,
+        jalaliDate: String,
+        timeMinutes: Int,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean = taskMutationMutex.withLock {
+        TaskSnoozeManager.handleSnooze(
+            context = getApplication(),
+            taskId = taskId,
+            targetJalaliDate = jalaliDate,
+            targetTimeMinutes = timeMinutes,
+            nowMillis = nowMillis
+        )
+    }
+
+    fun snoozeTaskTo(
+        taskId: String,
+        jalaliDate: String,
+        timeMinutes: Int,
+        onSuccess: (Boolean) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val snoozed = snoozeTaskToInternal(taskId, jalaliDate, timeMinutes)
+                withContext(Dispatchers.Main) { onSuccess(snoozed) }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در به تعویق انداختن وظیفه"
                 withContext(Dispatchers.Main) { onError(msg) }
             }
         }
