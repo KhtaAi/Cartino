@@ -132,7 +132,18 @@ data class VaultImportArchiveReport(
     val renamedFiles: Int
 )
 
+const val ALL_TASKS_VIRTUAL_LIST_ID = "__all_tasks__"
+const val TODAY_VIRTUAL_LIST_ID = "__today__"
+const val NEXT_7_DAYS_VIRTUAL_LIST_ID = "__next7days__"
+const val OVERDUE_VIRTUAL_LIST_ID = "__overdue__"
+val VIRTUAL_TASK_LIST_IDS: Set<String> = setOf(
+    ALL_TASKS_VIRTUAL_LIST_ID,
+    TODAY_VIRTUAL_LIST_ID,
+    NEXT_7_DAYS_VIRTUAL_LIST_ID,
+    OVERDUE_VIRTUAL_LIST_ID
+)
 internal const val PREF_TASKS_ACTIVE_LIST_ID = "tasks_active_list_id"
+internal const val PREF_TASKS_LAST_REAL_LIST_ID = "tasks_last_real_list_id"
 
 class CartinoViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -293,6 +304,20 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
 
     private val _activeTaskListId = MutableStateFlow(initialActiveTaskListId)
     val activeTaskListId: StateFlow<String?> = _activeTaskListId.asStateFlow()
+
+    private val initialLastRealTaskListId: String? =
+        plainPrefs.getString(PREF_TASKS_LAST_REAL_LIST_ID, null)
+            ?.takeIf { it.isNotBlank() && it !in VIRTUAL_TASK_LIST_IDS }
+            ?: initialActiveTaskListId?.takeIf { it !in VIRTUAL_TASK_LIST_IDS }
+
+    private val _lastRealTaskListId = MutableStateFlow(initialLastRealTaskListId)
+    val lastRealTaskListId: StateFlow<String?> = _lastRealTaskListId.asStateFlow()
+
+    @Volatile
+    private var hasExplicitActiveTaskListUpdate = false
+
+    @Volatile
+    private var hasExplicitLastRealTaskListUpdate = false
 
     val allTasks: StateFlow<List<TaskItem>> = combine(
         taskDao.getAllTaskLists(),
@@ -3175,22 +3200,61 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
     }
 
     internal suspend fun validateInitialActiveTaskListInternal() {
-        val candidateId = initialActiveTaskListId ?: return
-        val exists = taskMutationMutex.withLock {
-            taskDao.getTaskListById(candidateId) != null
-        }
-        if (!exists && _activeTaskListId.value == candidateId) {
-            _activeTaskListId.value = null
-            plainPrefs.edit().remove(PREF_TASKS_ACTIVE_LIST_ID).apply()
+        taskMutationMutex.withLock {
+            val allLists = taskDao.getAllTaskListsList()
+            if (!hasExplicitActiveTaskListUpdate) {
+                val candidateId = initialActiveTaskListId
+                if (candidateId != null && candidateId !in VIRTUAL_TASK_LIST_IDS) {
+                    val exists = allLists.any { it.id == candidateId }
+                    if (!exists && _activeTaskListId.value == candidateId) {
+                        plainPrefs.edit().remove(PREF_TASKS_ACTIVE_LIST_ID).commit()
+                        _activeTaskListId.value = null
+                    }
+                }
+            }
+
+            if (!hasExplicitLastRealTaskListUpdate) {
+                val currentLastReal = _lastRealTaskListId.value
+                val resolvedLastReal = if (
+                    currentLastReal != null &&
+                    currentLastReal !in VIRTUAL_TASK_LIST_IDS &&
+                    allLists.any { it.id == currentLastReal }
+                ) {
+                    currentLastReal
+                } else {
+                    allLists.firstOrNull()?.id
+                }
+                if (resolvedLastReal != null) {
+                    if (plainPrefs.getString(PREF_TASKS_LAST_REAL_LIST_ID, null) != resolvedLastReal) {
+                        plainPrefs.edit().putString(PREF_TASKS_LAST_REAL_LIST_ID, resolvedLastReal).commit()
+                    }
+                } else {
+                    plainPrefs.edit().remove(PREF_TASKS_LAST_REAL_LIST_ID).commit()
+                }
+                _lastRealTaskListId.value = resolvedLastReal
+            }
         }
     }
 
     fun setActiveTaskList(listId: String?) {
         val normalizedId = listId?.trim()?.takeIf { it.isNotBlank() }
+        hasExplicitActiveTaskListUpdate = true
         if (normalizedId == null) {
             _activeTaskListId.value = null
             viewModelScope.launch(Dispatchers.IO) {
-                plainPrefs.edit().remove(PREF_TASKS_ACTIVE_LIST_ID).apply()
+                taskMutationMutex.withLock {
+                    plainPrefs.edit().remove(PREF_TASKS_ACTIVE_LIST_ID).commit()
+                }
+            }
+            return
+        }
+
+        if (normalizedId in VIRTUAL_TASK_LIST_IDS) {
+            _activeTaskListId.value = normalizedId
+            viewModelScope.launch(Dispatchers.IO) {
+                taskMutationMutex.withLock {
+                    plainPrefs.edit().putString(PREF_TASKS_ACTIVE_LIST_ID, normalizedId).commit()
+                }
             }
             return
         }
@@ -3198,22 +3262,30 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         val knownInFlow = allTaskLists.value.any { it.id == normalizedId }
         if (knownInFlow) {
             _activeTaskListId.value = normalizedId
+            _lastRealTaskListId.value = normalizedId
+            hasExplicitLastRealTaskListUpdate = true
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val exists = knownInFlow || taskMutationMutex.withLock {
-                taskDao.getTaskListById(normalizedId) != null
-            }
-            if (exists) {
-                _activeTaskListId.value = normalizedId
-                plainPrefs.edit().putString(PREF_TASKS_ACTIVE_LIST_ID, normalizedId).apply()
-            } else {
-                _activeTaskListId.value = null
-                plainPrefs.edit().remove(PREF_TASKS_ACTIVE_LIST_ID).apply()
+            taskMutationMutex.withLock {
+                val exists = knownInFlow || taskDao.getTaskListById(normalizedId) != null
+                if (exists) {
+                    hasExplicitLastRealTaskListUpdate = true
+                    plainPrefs.edit()
+                        .putString(PREF_TASKS_ACTIVE_LIST_ID, normalizedId)
+                        .putString(PREF_TASKS_LAST_REAL_LIST_ID, normalizedId)
+                        .commit()
+                    _activeTaskListId.value = normalizedId
+                    _lastRealTaskListId.value = normalizedId
+                } else {
+                    plainPrefs.edit().remove(PREF_TASKS_ACTIVE_LIST_ID).commit()
+                    _activeTaskListId.value = null
+                }
             }
         }
     }
 
     internal suspend fun addOrUpdateTaskListInternal(taskList: TaskList): TaskList = taskMutationMutex.withLock {
+        require(taskList.id !in VIRTUAL_TASK_LIST_IDS) { "شناسه لیست نامعتبر است" }
         val trimmedName = taskList.name.trim()
         require(trimmedName.isNotEmpty()) { "نام لیست وظایف نمی‌تواند خالی باشد" }
 
@@ -3229,6 +3301,11 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
             existing.copy(name = trimmedName)
         }
         taskDao.insertTaskList(saved)
+        if (existing == null) {
+            hasExplicitLastRealTaskListUpdate = true
+            plainPrefs.edit().putString(PREF_TASKS_LAST_REAL_LIST_ID, saved.id).commit()
+            _lastRealTaskListId.value = saved.id
+        }
         saved
     }
 
@@ -3288,12 +3365,22 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
     }
 
     internal suspend fun deleteTaskListCascadeInternal(listId: String): Boolean = taskMutationMutex.withLock {
+        if (listId in VIRTUAL_TASK_LIST_IDS) return@withLock false
         val listTasks = taskDao.getTasksListByListId(listId)
         val deleted = taskDao.deleteTaskListCascadeAndEnsureDefault(listId, TaskList.DEFAULT_NAME)
         if (deleted) {
             if (_activeTaskListId.value == listId) {
+                plainPrefs.edit().remove(PREF_TASKS_ACTIVE_LIST_ID).commit()
                 _activeTaskListId.value = null
-                plainPrefs.edit().remove(PREF_TASKS_ACTIVE_LIST_ID).apply()
+            }
+            if (_lastRealTaskListId.value == listId || _lastRealTaskListId.value == null) {
+                val remainingFirstId = taskDao.getAllTaskListsList().firstOrNull()?.id
+                if (remainingFirstId != null) {
+                    plainPrefs.edit().putString(PREF_TASKS_LAST_REAL_LIST_ID, remainingFirstId).commit()
+                } else {
+                    plainPrefs.edit().remove(PREF_TASKS_LAST_REAL_LIST_ID).commit()
+                }
+                _lastRealTaskListId.value = remainingFirstId
             }
             val app = getApplication<Application>()
             listTasks.forEach { item ->
@@ -3334,6 +3421,7 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         val trimmedTitle = task.title.trim()
         require(trimmedTitle.isNotEmpty()) { "عنوان وظیفه نمی‌تواند خالی باشد" }
 
+        require(task.listId !in VIRTUAL_TASK_LIST_IDS) { "شناسه لیست نامعتبر است" }
         val targetList = taskDao.getTaskListById(task.listId)
             ?: throw IllegalArgumentException("لیست مورد نظر یافت نشد")
 
@@ -3641,6 +3729,7 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
     }
 
     internal suspend fun moveTaskToListInternal(taskId: String, targetListId: String): TaskItem = taskMutationMutex.withLock {
+        require(targetListId !in VIRTUAL_TASK_LIST_IDS) { "شناسه لیست مقصد نامعتبر است" }
         val existing = taskDao.getTaskById(taskId)
             ?: throw IllegalArgumentException("وظیفه مورد نظر یافت نشد")
         val targetList = taskDao.getTaskListById(targetListId)

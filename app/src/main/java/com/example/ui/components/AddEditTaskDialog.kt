@@ -81,6 +81,7 @@ fun AddEditTaskDialog(
     subtasks: List<TaskItem> = emptyList(),
     availableLists: List<TaskList>,
     defaultListId: String,
+    defaultDueDateJalali: String = "",
     onDismiss: () -> Unit,
     onSave: (TaskItem) -> Unit,
     onQuickAddSubtask: (String) -> Unit = {},
@@ -104,7 +105,12 @@ fun AddEditTaskDialog(
     val stateKey = initialTask?.id ?: fixedParentTask?.id?.let { "new_sub_$it" } ?: "new_top"
     var title by remember(stateKey) { mutableStateOf(initialTask?.title ?: "") }
     var details by remember(stateKey) { mutableStateOf(initialTask?.details ?: "") }
-    var dueDateJalali by remember(stateKey) { mutableStateOf(initialTask?.dueDateJalali ?: "") }
+    var dueDateJalali by remember(stateKey) {
+        mutableStateOf(
+            initialTask?.dueDateJalali
+                ?: if (fixedParentTask == null) defaultDueDateJalali.trim() else ""
+        )
+    }
     var dueTimeMinutes by remember(stateKey) { mutableStateOf(initialTask?.dueTimeMinutes) }
     var recurrenceType by remember(stateKey) {
         mutableIntStateOf(initialTask?.recurrenceType ?: TaskItem.RECURRENCE_NONE)

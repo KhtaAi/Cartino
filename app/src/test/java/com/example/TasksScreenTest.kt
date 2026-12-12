@@ -268,6 +268,8 @@ class TasksScreenTest {
 
         composeTestRule.onNodeWithTag("task_row_t-edit").performClick()
         composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("task_view_edit_button").performClick()
+        composeTestRule.waitForIdle()
 
         // Verify pre-filled fields
         composeTestRule.onNodeWithTag("task_sheet_title_field").assertTextContains("خرید نان")

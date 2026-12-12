@@ -123,6 +123,7 @@ fun TaskItemRow(
     onClick: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
+    onEditClick: () -> Unit = onClick,
     isSubtaskRow: Boolean = false,
     subtaskDoneCount: Int = 0,
     subtaskTotalCount: Int = 0,
@@ -467,7 +468,9 @@ fun TaskItemRow(
                                         0.8.dp,
                                         MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
                                     ),
-                                    modifier = Modifier.align(Alignment.CenterVertically)
+                                    modifier = Modifier
+                                        .align(Alignment.CenterVertically)
+                                        .testTag("task_list_chip_${task.id}")
                                 ) {
                                     Text(
                                         text = listNameBadge,
@@ -514,7 +517,7 @@ fun TaskItemRow(
                             },
                             onClick = {
                                 menuExpanded = false
-                                onClick()
+                                onEditClick()
                             },
                             modifier = Modifier.testTag("task_edit_${task.id}")
                         )

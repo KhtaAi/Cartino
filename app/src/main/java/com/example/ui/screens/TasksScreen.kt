@@ -32,14 +32,18 @@ import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.EventBusy
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TaskAlt
+import androidx.compose.material.icons.filled.Today
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
@@ -91,15 +95,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.example.data.model.TaskItem
 import com.example.data.model.TaskList
+import com.example.ui.ALL_TASKS_VIRTUAL_LIST_ID
 import com.example.ui.CartinoViewModel
+import com.example.ui.NEXT_7_DAYS_VIRTUAL_LIST_ID
+import com.example.ui.OVERDUE_VIRTUAL_LIST_ID
+import com.example.ui.TODAY_VIRTUAL_LIST_ID
 import com.example.ui.components.AddEditTaskDialog
 import com.example.ui.components.MoveTaskToListDialog
 import com.example.ui.components.SelectParentTaskDialog
 import com.example.ui.components.TaskItemRow
 import com.example.ui.components.TaskSnoozeDialog
+import com.example.ui.components.TaskViewSheet
 import com.example.ui.components.formatSnoozeSnackbarMessage
 import com.example.ui.theme.VazirmatnFontFamily
 import com.example.util.JalaliCalendarHelper
+import com.example.util.TaskSmartViewFilter
 import com.example.util.TaskSnoozeManager
 import com.example.util.TextPreprocessor
 import kotlinx.coroutines.Dispatchers
@@ -197,6 +207,7 @@ fun TasksScreen(
     val searchQuery by viewModel.searchQuery.collectAsState()
     val sortModePref by viewModel.tasksSortMode.collectAsState()
     val activeTaskListId by viewModel.activeTaskListId.collectAsState()
+    val lastRealTaskListId by viewModel.lastRealTaskListId.collectAsState()
     val snoozeQuickOptions by viewModel.taskSnoozeQuickOptions.collectAsState()
     val pendingSnoozeTaskId by viewModel.pendingSnoozeTaskId.collectAsState()
     var snoozeTargetTask by remember { mutableStateOf<TaskItem?>(null) }
@@ -224,6 +235,7 @@ fun TasksScreen(
         sortMode = TaskSortMode.fromPref(sortModePref),
         onSortModeChange = { mode -> viewModel.setTasksSortMode(mode.prefValue) },
         activeListId = activeTaskListId,
+        lastRealListId = lastRealTaskListId,
         onActiveListChange = { listId -> viewModel.setActiveTaskList(listId) },
         snoozeTargetTask = snoozeTargetTask,
         onSnoozeTargetTaskChange = { snoozeTargetTask = it },
@@ -376,6 +388,7 @@ internal fun TasksScreenContent(
     snackbarEvent: Pair<Long, String>? = null,
     onSnackbarEventConsumed: () -> Unit = {},
     activeListId: String? = null,
+    lastRealListId: String? = null,
     onActiveListChange: (String?) -> Unit = {},
     snoozeTargetTask: TaskItem? = null,
     onSnoozeTargetTaskChange: (TaskItem?) -> Unit = {},
@@ -402,15 +415,31 @@ internal fun TasksScreenContent(
         selectedListId = activeListId
     }
 
-    val resolvedCurrentList = remember(taskLists, selectedListId) {
-        taskLists.find { it.id == selectedListId }
-            ?: taskLists.firstOrNull()
+    val isAllTasksView = selectedListId == ALL_TASKS_VIRTUAL_LIST_ID
+    val isTodayView = selectedListId == TODAY_VIRTUAL_LIST_ID
+    val isNext7DaysView = selectedListId == NEXT_7_DAYS_VIRTUAL_LIST_ID
+    val isOverdueView = selectedListId == OVERDUE_VIRTUAL_LIST_ID
+    val isSmartView = isTodayView || isNext7DaysView || isOverdueView
+    val isVirtualView = isAllTasksView || isSmartView
+
+    val resolvedCurrentList = remember(taskLists, selectedListId, isVirtualView) {
+        if (isVirtualView) {
+            null
+        } else {
+            taskLists.find { it.id == selectedListId }
+                ?: taskLists.firstOrNull()
+        }
     }
 
-    var isCompletedExpanded by rememberSaveable(resolvedCurrentList?.id) { mutableStateOf(false) }
+    val completedSectionScopeKey = if (isVirtualView) {
+        selectedListId
+    } else {
+        resolvedCurrentList?.id
+    }
+    var isCompletedExpanded by rememberSaveable(completedSectionScopeKey) { mutableStateOf(false) }
     val mainListState = rememberLazyListState()
 
-    LaunchedEffect(sortMode, resolvedCurrentList?.id) {
+    LaunchedEffect(sortMode, completedSectionScopeKey) {
         mainListState.scrollToItem(0)
     }
 
@@ -419,16 +448,36 @@ internal fun TasksScreenContent(
     }
 
     val isSearching = searchQuery.isNotBlank()
-    val isManualDragEnabled = sortMode == TaskSortMode.MANUAL && !isSearching
+    val isManualDragEnabled = sortMode == TaskSortMode.MANUAL && !isSearching && !isVirtualView
     val listById = remember(taskLists) { taskLists.associateBy { it.id } }
     val taskById = remember(tasks) { tasks.associateBy { it.id } }
+    val listRankById = remember(taskLists) {
+        taskLists
+            .sortedWith(compareBy<TaskList> { it.sortOrder }.thenBy { it.createdAt })
+            .mapIndexed { index, list -> list.id to index }
+            .toMap()
+    }
 
     val currentListId = resolvedCurrentList?.id
-    val currentListTopLevelTasks = remember(tasks, currentListId) {
-        if (currentListId == null) {
-            tasks.filter { it.parentTaskId == null }
-        } else {
-            tasks.filter { it.listId == currentListId && it.parentTaskId == null }
+    val currentListTopLevelTasks = remember(
+        tasks,
+        currentListId,
+        isAllTasksView,
+        isTodayView,
+        isNext7DaysView,
+        isOverdueView,
+        todayJalali,
+        currentMinutesOfDay
+    ) {
+        val topLevel = tasks.filter { it.parentTaskId == null }
+        when {
+            isTodayView -> topLevel.filter { TaskSmartViewFilter.isToday(it, todayJalali) }
+            isNext7DaysView -> topLevel.filter { TaskSmartViewFilter.isNext7Days(it, todayJalali) }
+            isOverdueView -> topLevel.filter {
+                TaskSmartViewFilter.isOverdue(it, todayJalali, currentMinutesOfDay)
+            }
+            isAllTasksView || currentListId == null -> topLevel
+            else -> topLevel.filter { it.listId == currentListId }
         }
     }
 
@@ -441,20 +490,39 @@ internal fun TasksScreenContent(
             }
     }
 
-    val activeTasks = remember(currentListTopLevelTasks, sortMode) {
-        sortActiveTasks(
-            tasks = currentListTopLevelTasks.filter { !it.isCompleted },
-            sortMode = sortMode
-        )
+    val activeTasks = remember(
+        currentListTopLevelTasks,
+        sortMode,
+        isAllTasksView,
+        isSmartView,
+        listRankById
+    ) {
+        val activeOnly = currentListTopLevelTasks.filter { !it.isCompleted }
+        when {
+            isSmartView -> TaskSmartViewFilter.sortSmartViewTasks(activeOnly)
+            isAllTasksView && sortMode == TaskSortMode.MANUAL -> activeOnly.sortedWith(
+                compareBy<TaskItem> { listRankById[it.listId] ?: Int.MAX_VALUE }
+                    .thenBy { it.sortOrder }
+                    .thenBy { it.createdAt }
+            )
+            else -> sortActiveTasks(
+                tasks = activeOnly,
+                sortMode = sortMode
+            )
+        }
     }
 
-    val completedTasks = remember(currentListTopLevelTasks) {
-        currentListTopLevelTasks
-            .filter { it.isCompleted }
-            .sortedWith(
-                compareByDescending<TaskItem> { it.completedAt ?: 0L }
-                    .thenByDescending { it.updatedAt }
-            )
+    val completedTasks = remember(currentListTopLevelTasks, isOverdueView) {
+        if (isOverdueView) {
+            emptyList()
+        } else {
+            currentListTopLevelTasks
+                .filter { it.isCompleted }
+                .sortedWith(
+                    compareByDescending<TaskItem> { it.completedAt ?: 0L }
+                        .thenByDescending { it.updatedAt }
+                )
+        }
     }
 
     var dragSession by remember { mutableStateOf<TaskDragSession?>(null) }
@@ -521,6 +589,18 @@ internal fun TasksScreenContent(
             list.id to tasks.count { it.listId == list.id && it.parentTaskId == null && !it.isCompleted }
         }
     }
+    val allListsOpenCount = remember(tasks) {
+        tasks.count { it.parentTaskId == null && !it.isCompleted }
+    }
+    val todayOpenCount = remember(tasks, todayJalali) {
+        tasks.count { !it.isCompleted && TaskSmartViewFilter.isToday(it, todayJalali) }
+    }
+    val next7DaysOpenCount = remember(tasks, todayJalali) {
+        tasks.count { !it.isCompleted && TaskSmartViewFilter.isNext7Days(it, todayJalali) }
+    }
+    val overdueOpenCount = remember(tasks, todayJalali, currentMinutesOfDay) {
+        tasks.count { TaskSmartViewFilter.isOverdue(it, todayJalali, currentMinutesOfDay) }
+    }
 
     val searchResults = remember(tasks, searchQuery, isSearching) {
         if (!isSearching) {
@@ -541,8 +621,17 @@ internal fun TasksScreenContent(
     var showListSwitcherSheet by remember { mutableStateOf(false) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var showAddTaskSheet by remember { mutableStateOf(false) }
+    var selectedTaskForView by remember { mutableStateOf<TaskItem?>(null) }
     var editingTask by remember { mutableStateOf<TaskItem?>(null) }
     var subtaskParentTarget by remember { mutableStateOf<TaskItem?>(null) }
+
+    val onOpenTaskView: (TaskItem) -> Unit = { task ->
+        selectedTaskForView = task
+    }
+    val onEditTask: (TaskItem) -> Unit = { task ->
+        selectedTaskForView = null
+        editingTask = task
+    }
 
     var moveTargetTask by remember { mutableStateOf<TaskItem?>(null) }
     var indentTargetTask by remember { mutableStateOf<TaskItem?>(null) }
@@ -728,6 +817,7 @@ internal fun TasksScreenContent(
         floatingActionButton = {
             FloatingActionButton(
                 onClick = {
+                    selectedTaskForView = null
                     editingTask = null
                     subtaskParentTarget = null
                     showAddTaskSheet = true
@@ -802,7 +892,22 @@ internal fun TasksScreenContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    val openCount = activeTasks.size
+                    val openCount = if (isAllTasksView) allListsOpenCount else activeTasks.size
+                    val switcherTitle = when {
+                        isAllTasksView -> "همه وظایف"
+                        isTodayView -> "امروز"
+                        isNext7DaysView -> "۷ روز آینده"
+                        isOverdueView -> "عقب‌افتاده"
+                        else -> resolvedCurrentList?.name ?: TaskList.DEFAULT_NAME
+                    }
+                    val switcherIcon = when {
+                        isAllTasksView -> Icons.Default.Checklist
+                        isTodayView -> Icons.Default.Today
+                        isNext7DaysView -> Icons.Default.DateRange
+                        isOverdueView -> Icons.Default.EventBusy
+                        else -> Icons.AutoMirrored.Filled.List
+                    }
+                    val isOverdueBadgeHighlight = isOverdueView && openCount > 0
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
@@ -826,14 +931,18 @@ internal fun TasksScreenContent(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.List,
+                                    imageVector = switcherIcon,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
+                                    tint = if (isOverdueBadgeHighlight) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = resolvedCurrentList?.name ?: TaskList.DEFAULT_NAME,
+                                    text = switcherTitle,
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface,
@@ -844,13 +953,21 @@ internal fun TasksScreenContent(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
-                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                    color = if (isOverdueBadgeHighlight) {
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+                                    } else {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                    }
                                 ) {
                                     Text(
                                         text = String.format(Locale.US, "%d", openCount),
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.primary,
+                                        color = if (isOverdueBadgeHighlight) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        },
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                                     )
                                 }
@@ -864,68 +981,70 @@ internal fun TasksScreenContent(
                         }
                     }
 
-                    Box {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
-                        ) {
-                            IconButton(
-                                onClick = { sortMenuExpanded = true },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .testTag("tasks_sort_menu")
+                    if (!isSmartView) {
+                        Box {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
                             ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Sort,
-                                    contentDescription = "مرتب‌سازی",
-                                    tint = if (sortMode == TaskSortMode.DUE_DATE) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    }
+                                IconButton(
+                                    onClick = { sortMenuExpanded = true },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("tasks_sort_menu")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Sort,
+                                        contentDescription = "مرتب‌سازی",
+                                        tint = if (sortMode == TaskSortMode.DUE_DATE) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                            }
+
+                            DropdownMenu(
+                                expanded = sortMenuExpanded,
+                                onDismissRequest = { sortMenuExpanded = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(TaskSortMode.MANUAL.titleFa) },
+                                    trailingIcon = if (sortMode == TaskSortMode.MANUAL) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    } else null,
+                                    onClick = {
+                                        sortMenuExpanded = false
+                                        onSortModeChange(TaskSortMode.MANUAL)
+                                    },
+                                    modifier = Modifier.testTag("tasks_sort_option_manual")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(TaskSortMode.DUE_DATE.titleFa) },
+                                    trailingIcon = if (sortMode == TaskSortMode.DUE_DATE) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    } else null,
+                                    onClick = {
+                                        sortMenuExpanded = false
+                                        onSortModeChange(TaskSortMode.DUE_DATE)
+                                    },
+                                    modifier = Modifier.testTag("tasks_sort_option_due_date")
                                 )
                             }
-                        }
-
-                        DropdownMenu(
-                            expanded = sortMenuExpanded,
-                            onDismissRequest = { sortMenuExpanded = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text(TaskSortMode.MANUAL.titleFa) },
-                                trailingIcon = if (sortMode == TaskSortMode.MANUAL) {
-                                    {
-                                        Icon(
-                                            imageVector = Icons.Default.Check,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                } else null,
-                                onClick = {
-                                    sortMenuExpanded = false
-                                    onSortModeChange(TaskSortMode.MANUAL)
-                                },
-                                modifier = Modifier.testTag("tasks_sort_option_manual")
-                            )
-                            DropdownMenuItem(
-                                text = { Text(TaskSortMode.DUE_DATE.titleFa) },
-                                trailingIcon = if (sortMode == TaskSortMode.DUE_DATE) {
-                                    {
-                                        Icon(
-                                            imageVector = Icons.Default.Check,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                } else null,
-                                onClick = {
-                                    sortMenuExpanded = false
-                                    onSortModeChange(TaskSortMode.DUE_DATE)
-                                },
-                                modifier = Modifier.testTag("tasks_sort_option_due_date")
-                            )
                         }
                     }
                 }
@@ -992,7 +1111,8 @@ internal fun TasksScreenContent(
                             TaskItemRow(
                                 task = task,
                                 onToggleComplete = { onToggleComplete(task) },
-                                onClick = { editingTask = task },
+                                onClick = { onOpenTaskView(task) },
+                                onEditClick = { onEditTask(task) },
                                 onDelete = { handleDeleteWithUndo(task) },
                                 isSubtaskRow = false,
                                 subtaskDoneCount = childSubs.count { it.isCompleted },
@@ -1027,6 +1147,12 @@ internal fun TasksScreenContent(
                 val isListCompletelyEmpty = activeTasks.isEmpty() && completedTasks.isEmpty()
 
                 if (isListCompletelyEmpty) {
+                    val emptyTitleText = when {
+                        isTodayView -> "امروز وظیفه‌ای نداری"
+                        isNext7DaysView -> "در ۷ روز آینده وظیفه‌ای نیست"
+                        isOverdueView -> "وظیفه عقب‌افتاده‌ای نداری"
+                        else -> "وظیفه‌ای ندارید"
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -1046,7 +1172,7 @@ internal fun TasksScreenContent(
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = Icons.Default.TaskAlt,
-                                        contentDescription = "وظیفه‌ای ندارید",
+                                        contentDescription = emptyTitleText,
                                         modifier = Modifier.size(40.dp),
                                         tint = MaterialTheme.colorScheme.primary
                                     )
@@ -1054,7 +1180,7 @@ internal fun TasksScreenContent(
                             }
                             Spacer(modifier = Modifier.height(16.dp))
                             Text(
-                                text = "وظیفه‌ای ندارید",
+                                text = emptyTitleText,
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface,
@@ -1088,7 +1214,12 @@ internal fun TasksScreenContent(
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text(
-                                        text = "همه وظایف این لیست انجام شده‌اند",
+                                        text = when {
+                                            isTodayView -> "همه وظایف امروز انجام شده‌اند"
+                                            isNext7DaysView -> "همه وظایف ۷ روز آینده انجام شده‌اند"
+                                            isAllTasksView -> "همه وظایف انجام شده‌اند"
+                                            else -> "همه وظایف این لیست انجام شده‌اند"
+                                        },
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.primary,
                                         fontWeight = FontWeight.Medium,
@@ -1123,7 +1254,8 @@ internal fun TasksScreenContent(
                                     TaskItemRow(
                                         task = parentTask,
                                         onToggleComplete = { onToggleComplete(parentTask) },
-                                        onClick = { editingTask = parentTask },
+                                        onClick = { onOpenTaskView(parentTask) },
+                                        onEditClick = { onEditTask(parentTask) },
                                         onDelete = { handleDeleteWithUndo(parentTask) },
                                         modifier = itemModifier,
                                         isSubtaskRow = false,
@@ -1142,26 +1274,35 @@ internal fun TasksScreenContent(
                                         } else null,
                                         onMoveToList = { moveTargetTask = parentTask },
                                         onSnooze = { onSnoozeTargetTaskChange(parentTask) },
-                                        onMoveUp = {
-                                            swapAndReorder(
-                                                listId = parentTask.listId,
-                                                parentTaskId = null,
-                                                orderedIds = activeIds,
-                                                fromIndex = parentIndex,
-                                                toIndex = parentIndex - 1
-                                            )
+                                        onMoveUp = if (isVirtualView) null else {
+                                            {
+                                                swapAndReorder(
+                                                    listId = parentTask.listId,
+                                                    parentTaskId = null,
+                                                    orderedIds = activeIds,
+                                                    fromIndex = parentIndex,
+                                                    toIndex = parentIndex - 1
+                                                )
+                                            }
                                         },
                                         canMoveUp = canMoveParentUp,
-                                        onMoveDown = {
-                                            swapAndReorder(
-                                                listId = parentTask.listId,
-                                                parentTaskId = null,
-                                                orderedIds = activeIds,
-                                                fromIndex = parentIndex,
-                                                toIndex = parentIndex + 1
-                                            )
+                                        onMoveDown = if (isVirtualView) null else {
+                                            {
+                                                swapAndReorder(
+                                                    listId = parentTask.listId,
+                                                    parentTaskId = null,
+                                                    orderedIds = activeIds,
+                                                    fromIndex = parentIndex,
+                                                    toIndex = parentIndex + 1
+                                                )
+                                            }
                                         },
                                         canMoveDown = canMoveParentDown,
+                                        listNameBadge = if (isVirtualView) {
+                                            listById[parentTask.listId]?.name
+                                        } else {
+                                            null
+                                        },
                                         todayJalali = todayJalali,
                                         currentMinutesOfDay = currentMinutesOfDay
                                     )
@@ -1194,7 +1335,8 @@ internal fun TasksScreenContent(
                                         TaskItemRow(
                                             task = subtask,
                                             onToggleComplete = { onToggleComplete(subtask) },
-                                            onClick = { editingTask = subtask },
+                                            onClick = { onOpenTaskView(subtask) },
+                                            onEditClick = { onEditTask(subtask) },
                                             onDelete = { handleDeleteWithUndo(subtask) },
                                             modifier = subModifier,
                                             isSubtaskRow = true,
@@ -1207,24 +1349,28 @@ internal fun TasksScreenContent(
                                             },
                                             onPromoteToTopLevel = { onSetTaskParent(subtask, null) },
                                             onMoveToList = { moveTargetTask = subtask },
-                                            onMoveUp = {
-                                                swapAndReorder(
-                                                    listId = subtask.listId,
-                                                    parentTaskId = parentTask.id,
-                                                    orderedIds = subIds,
-                                                    fromIndex = subIndex,
-                                                    toIndex = subIndex - 1
-                                                )
+                                            onMoveUp = if (isVirtualView) null else {
+                                                {
+                                                    swapAndReorder(
+                                                        listId = subtask.listId,
+                                                        parentTaskId = parentTask.id,
+                                                        orderedIds = subIds,
+                                                        fromIndex = subIndex,
+                                                        toIndex = subIndex - 1
+                                                    )
+                                                }
                                             },
                                             canMoveUp = canMoveSubUp,
-                                            onMoveDown = {
-                                                swapAndReorder(
-                                                    listId = subtask.listId,
-                                                    parentTaskId = parentTask.id,
-                                                    orderedIds = subIds,
-                                                    fromIndex = subIndex,
-                                                    toIndex = subIndex + 1
-                                                )
+                                            onMoveDown = if (isVirtualView) null else {
+                                                {
+                                                    swapAndReorder(
+                                                        listId = subtask.listId,
+                                                        parentTaskId = parentTask.id,
+                                                        orderedIds = subIds,
+                                                        fromIndex = subIndex,
+                                                        toIndex = subIndex + 1
+                                                    )
+                                                }
                                             },
                                             canMoveDown = canMoveSubDown,
                                             todayJalali = todayJalali,
@@ -1286,7 +1432,8 @@ internal fun TasksScreenContent(
                                         TaskItemRow(
                                             task = completedParent,
                                             onToggleComplete = { onToggleComplete(completedParent) },
-                                            onClick = { editingTask = completedParent },
+                                            onClick = { onOpenTaskView(completedParent) },
+                                            onEditClick = { onEditTask(completedParent) },
                                             onDelete = { handleDeleteWithUndo(completedParent) },
                                             isSubtaskRow = false,
                                             subtaskDoneCount = subDoneCount,
@@ -1297,10 +1444,15 @@ internal fun TasksScreenContent(
                                                 { indentTargetTask = completedParent }
                                             } else null,
                                             onMoveToList = { moveTargetTask = completedParent },
-                                            onMoveUp = {},
+                                            onMoveUp = if (isVirtualView) null else { {} },
                                             canMoveUp = false,
-                                            onMoveDown = {},
+                                            onMoveDown = if (isVirtualView) null else { {} },
                                             canMoveDown = false,
+                                            listNameBadge = if (isVirtualView) {
+                                                listById[completedParent.listId]?.name
+                                            } else {
+                                                null
+                                            },
                                             todayJalali = todayJalali,
                                             currentMinutesOfDay = currentMinutesOfDay
                                         )
@@ -1311,15 +1463,16 @@ internal fun TasksScreenContent(
                                             TaskItemRow(
                                                 task = sub,
                                                 onToggleComplete = { onToggleComplete(sub) },
-                                                onClick = { editingTask = sub },
+                                                onClick = { onOpenTaskView(sub) },
+                                                onEditClick = { onEditTask(sub) },
                                                 onDelete = { handleDeleteWithUndo(sub) },
                                                 isSubtaskRow = true,
                                                 showDragHandle = false,
                                                 onPromoteToTopLevel = { onSetTaskParent(sub, null) },
                                                 onMoveToList = { moveTargetTask = sub },
-                                                onMoveUp = {},
+                                                onMoveUp = if (isVirtualView) null else { {} },
                                                 canMoveUp = false,
-                                                onMoveDown = {},
+                                                onMoveDown = if (isVirtualView) null else { {} },
                                                 canMoveDown = false,
                                                 todayJalali = todayJalali,
                                                 currentMinutesOfDay = currentMinutesOfDay
@@ -1348,10 +1501,10 @@ internal fun TasksScreenContent(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp)
-                        .padding(bottom = 24.dp)
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 12.dp)
                         .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1367,7 +1520,7 @@ internal fun TasksScreenContent(
                         TextButton(
                             onClick = { showCreateListDialog = true },
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
+                                .heightIn(min = 40.dp)
                                 .testTag("task_list_create_button")
                         ) {
                             Icon(
@@ -1382,13 +1535,134 @@ internal fun TasksScreenContent(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
 
+                    val pinnedVirtualRows = listOf(
+                        Triple(ALL_TASKS_VIRTUAL_LIST_ID, "همه وظایف", "task_list_all_row"),
+                        Triple(TODAY_VIRTUAL_LIST_ID, "امروز", "task_list_today_row"),
+                        Triple(NEXT_7_DAYS_VIRTUAL_LIST_ID, "۷ روز آینده", "task_list_next7_row"),
+                        Triple(OVERDUE_VIRTUAL_LIST_ID, "عقب‌افتاده", "task_list_overdue_row")
+                    )
+
+                    pinnedVirtualRows.forEach { (virtualId, label, tag) ->
+                        val isPinnedSelected = selectedListId == virtualId
+                        val pinnedCount = when (virtualId) {
+                            ALL_TASKS_VIRTUAL_LIST_ID -> allListsOpenCount
+                            TODAY_VIRTUAL_LIST_ID -> todayOpenCount
+                            NEXT_7_DAYS_VIRTUAL_LIST_ID -> next7DaysOpenCount
+                            OVERDUE_VIRTUAL_LIST_ID -> overdueOpenCount
+                            else -> 0
+                        }
+                        val isOverdueHighlight =
+                            virtualId == OVERDUE_VIRTUAL_LIST_ID && pinnedCount > 0
+                        val pinnedIcon = when (virtualId) {
+                            TODAY_VIRTUAL_LIST_ID -> Icons.Default.Today
+                            NEXT_7_DAYS_VIRTUAL_LIST_ID -> Icons.Default.DateRange
+                            OVERDUE_VIRTUAL_LIST_ID -> Icons.Default.EventBusy
+                            else -> Icons.Default.Checklist
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isPinnedSelected) {
+                                if (isOverdueHighlight) {
+                                    MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+                                } else {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                }
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                            },
+                            border = if (isPinnedSelected) {
+                                BorderStroke(
+                                    1.dp,
+                                    if (isOverdueHighlight) {
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                                    } else {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                                    }
+                                )
+                            } else null,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 38.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    selectedListId = virtualId
+                                    onActiveListChange(virtualId)
+                                    showListSwitcherSheet = false
+                                }
+                                .testTag(tag)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (isPinnedSelected) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = "انتخاب‌شده",
+                                        tint = if (isOverdueHighlight) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        },
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = pinnedIcon,
+                                        contentDescription = null,
+                                        tint = if (isOverdueHighlight) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        },
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = if (isPinnedSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isPinnedSelected) {
+                                        if (isOverdueHighlight) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        }
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = String.format(Locale.US, "%d", pinnedCount),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isOverdueHighlight) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+
                     taskLists.forEach { list ->
-                        val isSelected = list.id == resolvedCurrentList?.id
+                        val isSelected = !isAllTasksView && list.id == resolvedCurrentList?.id
                         val listOpenCount = openCountsByListId[list.id] ?: 0
                         var listMenuExpanded by remember(list.id) { mutableStateOf(false) }
 
                         Surface(
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(12.dp),
                             color = if (isSelected) {
                                 MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
                             } else {
@@ -1399,8 +1673,8 @@ internal fun TasksScreenContent(
                             } else null,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(14.dp))
+                                .heightIn(min = 38.dp)
+                                .clip(RoundedCornerShape(12.dp))
                                 .clickable {
                                     selectedListId = list.id
                                     onActiveListChange(list.id)
@@ -1411,7 +1685,7 @@ internal fun TasksScreenContent(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                    .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 if (isSelected) {
@@ -1459,7 +1733,7 @@ internal fun TasksScreenContent(
                                     IconButton(
                                         onClick = { listMenuExpanded = true },
                                         modifier = Modifier
-                                            .size(48.dp)
+                                            .size(40.dp)
                                             .testTag("task_list_menu_${list.id}")
                                     ) {
                                         Icon(
@@ -1755,14 +2029,64 @@ internal fun TasksScreenContent(
         )
     }
 
+    // Read-Only Task View ModalBottomSheet
+    selectedTaskForView?.let { target ->
+        val liveViewTask = taskById[target.id] ?: target
+        val viewSubtasks = if (!liveViewTask.isSubtask) {
+            subtasksByParentId[liveViewTask.id].orEmpty()
+        } else {
+            emptyList()
+        }
+        TaskViewSheet(
+            task = liveViewTask,
+            subtasks = viewSubtasks,
+            listName = listById[liveViewTask.listId]?.name,
+            showListChip = isVirtualView,
+            onToggleSubtaskComplete = { sub ->
+                onToggleComplete(sub)
+            },
+            onEdit = {
+                onEditTask(liveViewTask)
+            },
+            onDismiss = {
+                selectedTaskForView = null
+            }
+        )
+    }
+
     // Add / Edit Task / Add Subtask ModalBottomSheet
     if (showAddTaskSheet || editingTask != null || subtaskParentTarget != null) {
-        val defaultTargetListId = resolvedCurrentList?.id ?: taskLists.firstOrNull()?.id.orEmpty()
+        val resolvedLastRealListId = lastRealListId
+            ?.takeIf { candidate -> taskLists.any { it.id == candidate } }
+            ?: taskLists.firstOrNull()?.id.orEmpty()
+        val defaultTargetListId = if (isVirtualView) {
+            resolvedLastRealListId
+        } else {
+            resolvedCurrentList?.id ?: resolvedLastRealListId
+        }
         val liveEditingTask = editingTask?.let { taskById[it.id] ?: it }
         val editingSubtasks = if (liveEditingTask != null && !liveEditingTask.isSubtask) {
             subtasksByParentId[liveEditingTask.id].orEmpty()
         } else {
             emptyList()
+        }
+        val defaultDueDateForCreate = remember(
+            isTodayView,
+            isOverdueView,
+            isNext7DaysView,
+            todayJalali,
+            liveEditingTask,
+            subtaskParentTarget
+        ) {
+            if (liveEditingTask != null || subtaskParentTarget != null) {
+                ""
+            } else when {
+                isTodayView || isOverdueView ->
+                    TaskSmartViewFilter.normalizedTodayOrNull(todayJalali) ?: todayJalali
+                isNext7DaysView ->
+                    TaskSmartViewFilter.tomorrowJalaliDate(todayJalali)
+                else -> ""
+            }
         }
 
         AddEditTaskDialog(
@@ -1771,16 +2095,22 @@ internal fun TasksScreenContent(
             subtasks = editingSubtasks,
             availableLists = taskLists,
             defaultListId = defaultTargetListId,
+            defaultDueDateJalali = defaultDueDateForCreate,
             onDismiss = {
                 showAddTaskSheet = false
                 editingTask = null
                 subtaskParentTarget = null
             },
             onSave = { saved ->
+                val isCreatingTopLevel = liveEditingTask == null && subtaskParentTarget == null
                 onSaveTask(saved)
                 showAddTaskSheet = false
                 editingTask = null
                 subtaskParentTarget = null
+                if (isSmartView && isCreatingTopLevel) {
+                    val savedListName = listById[saved.listId]?.name ?: TaskList.DEFAULT_NAME
+                    showTransientSnackbar("در لیست «$savedListName» ذخیره شد")
+                }
             },
             onQuickAddSubtask = { subTitle ->
                 val parent = liveEditingTask ?: return@AddEditTaskDialog
@@ -1812,7 +2142,11 @@ internal fun TasksScreenContent(
                     onSnoozeTo(liveTarget, jalaliDate, timeMinutes)
                 },
                 onMarkDone = { onSnoozeMarkDone(liveTarget) },
-                onDismiss = { onSnoozeTargetTaskChange(null) }
+                onDismiss = { onSnoozeTargetTaskChange(null) },
+                todayDateProvider = {
+                    JalaliCalendarHelper.parseJalaliDate(todayJalali)
+                        ?: JalaliCalendarHelper.getCurrentJalaliDate()
+                }
             )
         }
     }

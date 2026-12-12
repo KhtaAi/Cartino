@@ -246,6 +246,8 @@ class TaskSubtaskUiTest {
         // Edit existing saved parent task shows live subtasks + quick-add input
         composeTestRule.onNodeWithTag("task_row_p1").performClick()
         composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("task_view_edit_button").performClick()
+        composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("task_sheet_subtasks_section").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("sheet_subtask_checkbox_s1").performScrollTo().assertIsDisplayed()
