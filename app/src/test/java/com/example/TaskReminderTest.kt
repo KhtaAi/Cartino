@@ -130,22 +130,34 @@ class TaskReminderTest {
             dueTimeMinutes = 8 * 60
         )
 
-        val selected = TaskReminderManager.selectDueCatchupTasks(
-            tasks = listOf(
-                exactNowTimed,
-                futureTimed,
-                alreadyNotified,
-                completedPast,
-                dateOnlyPast,
-                subtaskTimed,
-                pastTimed
-            ),
-            nowMillis = nowMillis,
-            isAlreadyNotified = { id -> id == "t-notified" },
-            timeZone = utc
+        val candidates = listOf(
+            exactNowTimed,
+            futureTimed,
+            alreadyNotified,
+            completedPast,
+            dateOnlyPast,
+            subtaskTimed,
+            pastTimed
         )
 
-        assertEquals(listOf("t-past", "t-now"), selected.map { it.id })
+        val selectedWithDefaultOn = TaskReminderManager.selectDueCatchupTasks(
+            tasks = candidates,
+            nowMillis = nowMillis,
+            isAlreadyNotified = { id -> id == "t-notified" },
+            timeZone = utc,
+            defaultReminderEnabled = true,
+            defaultReminderMinutes = 9 * 60
+        )
+        assertEquals(listOf("t-date-only", "t-past", "t-now"), selectedWithDefaultOn.map { it.id })
+
+        val selectedWithDefaultOff = TaskReminderManager.selectDueCatchupTasks(
+            tasks = candidates,
+            nowMillis = nowMillis,
+            isAlreadyNotified = { id -> id == "t-notified" },
+            timeZone = utc,
+            defaultReminderEnabled = false
+        )
+        assertEquals(listOf("t-past", "t-now"), selectedWithDefaultOff.map { it.id })
     }
 
     @Test

@@ -47,7 +47,7 @@ data class BackupRestoreResult(
 )
 
 data class BackupPayload(
-    val version: Int = 4,
+    val version: Int = 5,
     val totpSecret: String = "",
     val timestamp: Long = System.currentTimeMillis(),
     val totpRequired: Boolean = false,
@@ -71,7 +71,7 @@ class VaultArchiveNotFoundException(message: String) : IllegalStateException(mes
 
 object BackupSyncManager {
 
-    const val CURRENT_PAYLOAD_VERSION = 4
+    const val CURRENT_PAYLOAD_VERSION = 5
 
     private val moshi = Moshi.Builder()
         .add(KotlinJsonAdapterFactory())
@@ -695,6 +695,12 @@ object BackupSyncManager {
                     raw.recurrenceInterval.coerceAtLeast(1)
                 }
 
+                val (cleanAutoCleanMode, cleanAutoCleanValue) = TaskAutoCleanManager.sanitizePolicy(
+                    mode = raw.autoCleanMode,
+                    value = raw.autoCleanValue,
+                    isSubtask = false
+                )
+
                 val appendSortOrder = nextAppendSortOrder(resolvedListId, null)
                 val prepared = raw.copy(
                     id = resolvedId,
@@ -704,7 +710,9 @@ object BackupSyncManager {
                     dueTimeMinutes = cleanTime,
                     sortOrder = appendSortOrder,
                     recurrenceType = cleanRecurrenceType,
-                    recurrenceInterval = cleanRecurrenceInterval
+                    recurrenceInterval = cleanRecurrenceInterval,
+                    autoCleanMode = cleanAutoCleanMode,
+                    autoCleanValue = cleanAutoCleanValue
                 )
                 tasksToInsert.add(prepared)
                 existingTasksById[prepared.id] = prepared
@@ -725,6 +733,11 @@ object BackupSyncManager {
                     val fallbackListId = listIdMap[raw.listId]
                         ?: existingListsById[raw.listId]?.id
                         ?: resolveFallbackDefaultListId()
+                    val (cleanAutoCleanMode, cleanAutoCleanValue) = TaskAutoCleanManager.sanitizePolicy(
+                        mode = raw.autoCleanMode,
+                        value = raw.autoCleanValue,
+                        isSubtask = false
+                    )
                     val appendSortOrder = nextAppendSortOrder(fallbackListId, null)
                     val prepared = raw.copy(
                         id = resolvedId,
@@ -732,7 +745,9 @@ object BackupSyncManager {
                         parentTaskId = null,
                         dueDateJalali = JalaliCalendarHelper.normalizeJalaliDate(raw.dueDateJalali) ?: "",
                         dueTimeMinutes = raw.dueTimeMinutes?.takeIf { it in 0..1439 },
-                        sortOrder = appendSortOrder
+                        sortOrder = appendSortOrder,
+                        autoCleanMode = cleanAutoCleanMode,
+                        autoCleanValue = cleanAutoCleanValue
                     )
                     tasksToInsert.add(prepared)
                     existingTasksById[prepared.id] = prepared
@@ -752,7 +767,9 @@ object BackupSyncManager {
                     dueTimeMinutes = null,
                     sortOrder = appendSortOrder,
                     recurrenceType = TaskItem.RECURRENCE_NONE,
-                    recurrenceInterval = 1
+                    recurrenceInterval = 1,
+                    autoCleanMode = TaskItem.AUTO_CLEAN_OFF,
+                    autoCleanValue = 0
                 )
                 tasksToInsert.add(prepared)
                 existingTasksById[prepared.id] = prepared

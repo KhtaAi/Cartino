@@ -90,7 +90,7 @@ object TaskNotificationManager {
     ): Boolean {
         if (!TaskReminderManager.isRemindersEnabled(context)) return false
         if (task.isCompleted || task.isSubtask) return false
-        val mins = task.dueTimeMinutes ?: return false
+        val mins = TaskReminderManager.effectiveReminderMinutes(context, task) ?: return false
         if (mins !in 0..1439) return false
         if (!JalaliCalendarHelper.isValidJalaliDate(task.dueDateJalali)) return false
 
@@ -139,8 +139,21 @@ object TaskNotificationManager {
                 .setSound(soundUri)
                 .setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
 
+            TaskCompletionManager.buildCompletePendingIntent(
+                context = context,
+                taskId = task.id
+            )?.let { completeIntent ->
+                builder.addAction(
+                    NotificationCompat.Action.Builder(
+                        android.R.drawable.checkbox_on_background,
+                        TaskCompletionManager.COMPLETE_ACTION_LABEL,
+                        completeIntent
+                    ).build()
+                )
+            }
+
             TaskSnoozeManager.getQuickOptions(context)
-                .take(TaskSnoozeManager.MAX_NOTIFICATION_ACTIONS)
+                .take((TaskSnoozeManager.MAX_NOTIFICATION_ACTIONS - 1).coerceAtLeast(0))
                 .forEach { minutes ->
                     val actionIntent = TaskSnoozeManager.buildSnoozePendingIntent(
                         context = context,

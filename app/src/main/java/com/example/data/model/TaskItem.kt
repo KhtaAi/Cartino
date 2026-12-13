@@ -18,7 +18,9 @@ data class TaskItem(
     val recurrenceType: Int = RECURRENCE_NONE,
     val recurrenceInterval: Int = 1,
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val autoCleanMode: Int = AUTO_CLEAN_OFF,
+    val autoCleanValue: Int = 0
 ) {
     val isCompleted: Boolean
         get() = completedAt != null
@@ -32,5 +34,14 @@ data class TaskItem(
         const val RECURRENCE_WEEKLY = 2
         const val RECURRENCE_MONTHLY = 3
         const val RECURRENCE_YEARLY = 4
+
+        const val AUTO_CLEAN_OFF = 0
+        const val AUTO_CLEAN_COUNT = 1
+        const val AUTO_CLEAN_AGE_DAYS = 2
+
+        const val MIN_AUTO_CLEAN_COUNT = 1
+        const val MAX_AUTO_CLEAN_COUNT = 1000
+        const val MIN_AUTO_CLEAN_AGE_DAYS = 1
+        const val MAX_AUTO_CLEAN_AGE_DAYS = 3650
     }
 }

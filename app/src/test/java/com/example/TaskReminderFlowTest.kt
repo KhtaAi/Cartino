@@ -92,6 +92,7 @@ class TaskReminderFlowTest {
         taskDao.clearAllTaskLists()
 
         viewModel = CartinoViewModel(application)
+        viewModel.initialTasksSetupJob.join()
         viewModel.ensureDefaultTaskListInternal()
     }
 
@@ -222,7 +223,7 @@ class TaskReminderFlowTest {
         runBlocking {
             val defaultList = viewModel.ensureDefaultTaskListInternal()
 
-            // Date-only task must NOT be scheduled
+            // Date-only task schedules at default reminder time when enabled, and cancels when disabled
             val dateOnly = viewModel.addOrUpdateTaskInternal(
                 TaskItem(
                     id = "task-date-only",
@@ -232,12 +233,15 @@ class TaskReminderFlowTest {
                     dueTimeMinutes = null
                 )
             )
-            assertFalse(hasScheduledAlarmForTask(dateOnly.id))
+            assertTrue(hasScheduledAlarmForTask(dateOnly.id))
             assertTrue(
                 workManager.getWorkInfosForUniqueWork(TaskReminderManager.uniqueWorkName(dateOnly.id))
                     .get()
                     .isEmpty()
             )
+            viewModel.setTaskDefaultReminderEnabledInternal(false)
+            assertFalse(hasScheduledAlarmForTask(dateOnly.id))
+            viewModel.setTaskDefaultReminderEnabledInternal(true)
 
             // Future timed task schedules exact AlarmManager alarm and NO one-time WorkManager job
             val futureTimed = viewModel.addOrUpdateTaskInternal(

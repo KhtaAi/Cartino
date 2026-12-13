@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material3.BottomSheetDefaults
@@ -63,6 +65,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -70,7 +73,9 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.TaskItem
 import com.example.data.model.TaskList
 import com.example.ui.theme.VazirmatnFontFamily
+import com.example.util.TaskAutoCleanManager
 import com.example.util.TaskRecurrenceManager
+import com.example.util.TextPreprocessor
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -115,6 +120,27 @@ fun AddEditTaskDialog(
     var recurrenceType by remember(stateKey) {
         mutableIntStateOf(initialTask?.recurrenceType ?: TaskItem.RECURRENCE_NONE)
     }
+    val initialAutoCleanPolicy = remember(stateKey) {
+        if (initialTask == null || isSubtaskMode) {
+            TaskItem.AUTO_CLEAN_OFF to 0
+        } else {
+            TaskAutoCleanManager.sanitizePolicy(
+                mode = initialTask.autoCleanMode,
+                value = initialTask.autoCleanValue,
+                isSubtask = false
+            )
+        }
+    }
+    var autoCleanMode by remember(stateKey) { mutableIntStateOf(initialAutoCleanPolicy.first) }
+    var autoCleanValueText by remember(stateKey) {
+        mutableStateOf(
+            if (initialAutoCleanPolicy.first != TaskItem.AUTO_CLEAN_OFF && initialAutoCleanPolicy.second > 0) {
+                initialAutoCleanPolicy.second.toString()
+            } else {
+                ""
+            }
+        )
+    }
     var selectedListId by remember(stateKey, resolvedInitialListId) {
         mutableStateOf(resolvedInitialListId)
     }
@@ -123,8 +149,57 @@ fun AddEditTaskDialog(
     var showTitleError by remember(stateKey) { mutableStateOf(false) }
     var isListDropdownExpanded by remember { mutableStateOf(false) }
     var isRecurrenceDropdownExpanded by remember { mutableStateOf(false) }
+    var isAutoCleanDropdownExpanded by remember(stateKey) { mutableStateOf(false) }
     var showDatePicker by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }
+
+    val normalizedAutoCleanInput = TextPreprocessor.convertPersianArabicDigitsToEnglish(
+        autoCleanValueText.trim()
+    )
+    val parsedAutoCleanValue: Int? = if (
+        normalizedAutoCleanInput.isNotEmpty() &&
+        normalizedAutoCleanInput.all { it in '0'..'9' }
+    ) {
+        normalizedAutoCleanInput.toIntOrNull()
+    } else {
+        null
+    }
+    val autoCleanError: String? = if (isSubtaskMode) {
+        null
+    } else {
+        when (autoCleanMode) {
+            TaskItem.AUTO_CLEAN_COUNT -> {
+                if (parsedAutoCleanValue == null ||
+                    parsedAutoCleanValue !in TaskItem.MIN_AUTO_CLEAN_COUNT..TaskItem.MAX_AUTO_CLEAN_COUNT
+                ) {
+                    String.format(
+                        Locale.US,
+                        "عدد باید بین %d تا %d باشد",
+                        TaskItem.MIN_AUTO_CLEAN_COUNT,
+                        TaskItem.MAX_AUTO_CLEAN_COUNT
+                    )
+                } else {
+                    null
+                }
+            }
+            TaskItem.AUTO_CLEAN_AGE_DAYS -> {
+                if (parsedAutoCleanValue == null ||
+                    parsedAutoCleanValue !in TaskItem.MIN_AUTO_CLEAN_AGE_DAYS..TaskItem.MAX_AUTO_CLEAN_AGE_DAYS
+                ) {
+                    String.format(
+                        Locale.US,
+                        "عدد باید بین %d تا %d باشد",
+                        TaskItem.MIN_AUTO_CLEAN_AGE_DAYS,
+                        TaskItem.MAX_AUTO_CLEAN_AGE_DAYS
+                    )
+                } else {
+                    null
+                }
+            }
+            else -> null
+        }
+    }
+    val isAutoCleanValid = autoCleanError == null
 
     val selectedListName = remember(selectedListId, availableLists) {
         availableLists.find { it.id == selectedListId }?.name ?: TaskList.DEFAULT_NAME
@@ -489,6 +564,140 @@ fun AddEditTaskDialog(
                             }
                         }
 
+                        // Auto-Clean Completed Tasks Section (Top-level tasks only)
+                        val autoCleanOptions = remember {
+                            listOf(
+                                Triple(TaskItem.AUTO_CLEAN_OFF, "خاموش", "task_sheet_autoclean_option_off"),
+                                Triple(TaskItem.AUTO_CLEAN_COUNT, "بر اساس تعداد", "task_sheet_autoclean_option_count"),
+                                Triple(TaskItem.AUTO_CLEAN_AGE_DAYS, "بر اساس زمان", "task_sheet_autoclean_option_age")
+                            )
+                        }
+                        val selectedAutoCleanLabel = autoCleanOptions
+                            .firstOrNull { it.first == autoCleanMode }?.second
+                            ?: "خاموش"
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("task_sheet_autoclean_section"),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "پاک‌سازی خودکار انجام‌شده‌ها",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+
+                            ExposedDropdownMenuBox(
+                                expanded = isAutoCleanDropdownExpanded,
+                                onExpandedChange = { isAutoCleanDropdownExpanded = !isAutoCleanDropdownExpanded }
+                            ) {
+                                OutlinedTextField(
+                                    value = selectedAutoCleanLabel,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.DeleteSweep,
+                                            contentDescription = null,
+                                            tint = if (autoCleanMode != TaskItem.AUTO_CLEAN_OFF) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            }
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        ExposedDropdownMenuDefaults.TrailingIcon(
+                                            expanded = isAutoCleanDropdownExpanded
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .menuAnchor()
+                                        .testTag("task_sheet_autoclean_selector")
+                                )
+
+                                ExposedDropdownMenu(
+                                    expanded = isAutoCleanDropdownExpanded,
+                                    onDismissRequest = { isAutoCleanDropdownExpanded = false }
+                                ) {
+                                    autoCleanOptions.forEach { (modeOption, label, optionTag) ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = label,
+                                                    fontWeight = if (modeOption == autoCleanMode) {
+                                                        FontWeight.Bold
+                                                    } else {
+                                                        FontWeight.Normal
+                                                    }
+                                                )
+                                            },
+                                            onClick = {
+                                                autoCleanMode = modeOption
+                                                if (modeOption == TaskItem.AUTO_CLEAN_OFF) {
+                                                    autoCleanValueText = ""
+                                                }
+                                                isAutoCleanDropdownExpanded = false
+                                            },
+                                            modifier = Modifier.testTag(optionTag)
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (autoCleanMode != TaskItem.AUTO_CLEAN_OFF) {
+                                val valueFieldLabel = if (autoCleanMode == TaskItem.AUTO_CLEAN_COUNT) {
+                                    "تعداد نمونه‌های انجام‌شدهٔ نگه‌داشته‌شده"
+                                } else {
+                                    "حذف نمونه‌های قدیمی‌تر از چند روز"
+                                }
+                                val valueFieldPlaceholder = if (autoCleanMode == TaskItem.AUTO_CLEAN_COUNT) {
+                                    "1..1000"
+                                } else {
+                                    "1..3650"
+                                }
+                                OutlinedTextField(
+                                    value = autoCleanValueText,
+                                    onValueChange = { input ->
+                                        autoCleanValueText = TextPreprocessor.convertPersianArabicDigitsToEnglish(input)
+                                    },
+                                    label = { Text(valueFieldLabel) },
+                                    placeholder = { Text(valueFieldPlaceholder) },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    isError = autoCleanError != null,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("task_sheet_autoclean_value_input")
+                                )
+                                if (autoCleanError != null) {
+                                    Text(
+                                        text = autoCleanError,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp)
+                                            .testTag("task_sheet_autoclean_error")
+                                    )
+                                }
+                            }
+
+                            Text(
+                                text = "حذف خودکار دائمی است و قابل واگرد نیست؛ فقط نمونه‌های انجام‌شده حذف می‌شوند و وظیفهٔ فعال هرگز پاک نمی‌شود.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("task_sheet_autoclean_warning")
+                            )
+                        }
+
                         // Target List Selector
                         if (availableLists.isNotEmpty()) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -764,10 +973,23 @@ fun AddEditTaskDialog(
                             } else {
                                 initialTask?.recurrenceInterval?.coerceAtLeast(1) ?: 1
                             }
+                            val (finalAutoCleanMode, finalAutoCleanValue) = if (isSubtaskMode) {
+                                TaskItem.AUTO_CLEAN_OFF to 0
+                            } else {
+                                TaskAutoCleanManager.sanitizePolicy(
+                                    mode = autoCleanMode,
+                                    value = parsedAutoCleanValue ?: 0,
+                                    isSubtask = false
+                                )
+                            }
                             val savedTask = when {
                                 initialTask != null -> {
                                     if (isSubtaskMode) {
-                                        initialTask.copy(title = trimmedTitle)
+                                        initialTask.copy(
+                                            title = trimmedTitle,
+                                            autoCleanMode = TaskItem.AUTO_CLEAN_OFF,
+                                            autoCleanValue = 0
+                                        )
                                     } else {
                                         initialTask.copy(
                                             listId = selectedListId,
@@ -776,7 +998,9 @@ fun AddEditTaskDialog(
                                             dueDateJalali = cleanedDueDate,
                                             dueTimeMinutes = dueTimeMinutes,
                                             recurrenceType = finalRecurrenceType,
-                                            recurrenceInterval = finalRecurrenceInterval
+                                            recurrenceInterval = finalRecurrenceInterval,
+                                            autoCleanMode = finalAutoCleanMode,
+                                            autoCleanValue = finalAutoCleanValue
                                         )
                                     }
                                 }
@@ -795,12 +1019,15 @@ fun AddEditTaskDialog(
                                         dueDateJalali = cleanedDueDate,
                                         dueTimeMinutes = dueTimeMinutes,
                                         recurrenceType = finalRecurrenceType,
-                                        recurrenceInterval = finalRecurrenceInterval
+                                        recurrenceInterval = finalRecurrenceInterval,
+                                        autoCleanMode = finalAutoCleanMode,
+                                        autoCleanValue = finalAutoCleanValue
                                     )
                                 }
                             }
                             onSave(savedTask)
                         },
+                        enabled = isAutoCleanValid,
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.primary

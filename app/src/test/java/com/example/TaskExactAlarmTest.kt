@@ -235,7 +235,28 @@ class TaskExactAlarmTest {
             )
         )
 
-        val dateOnly = pastTask.copy(id = "skip-date-only", dueTimeMinutes = null)
+        val dateOnly = pastTask.copy(
+            id = "skip-date-only",
+            dueDateJalali = "1490/05/02",
+            dueTimeMinutes = null
+        )
+        val expectedDefaultDue = TaskReminderManager.calculateDueEpochMillis(
+            dateOnly.dueDateJalali,
+            TaskReminderManager.DEFAULT_REMINDER_MINUTES,
+            utc
+        )!!
+        assertTrue(
+            TaskReminderManager.scheduleTaskReminder(
+                application,
+                dateOnly,
+                nowMillis = nowMillis,
+                timeZone = utc
+            )
+        )
+        assertEquals(1, shadowAlarmManager.scheduledAlarms.size)
+        assertEquals(expectedDefaultDue, shadowAlarmManager.scheduledAlarms.first().triggerAtMs)
+
+        TaskReminderManager.setDefaultReminderEnabled(application, false)
         assertFalse(
             TaskReminderManager.scheduleTaskReminder(
                 application,
@@ -356,6 +377,7 @@ class TaskExactAlarmTest {
         assertFalse(TaskReminderManager.handleAlarmFire(application, "non-existent-id"))
         assertFalse(TaskReminderManager.handleAlarmFire(application, completed.id))
         assertFalse(TaskReminderManager.handleAlarmFire(application, subtask.id))
+        TaskReminderManager.setDefaultReminderEnabled(application, false)
         assertFalse(TaskReminderManager.handleAlarmFire(application, dateOnly.id))
         assertFalse(TaskReminderManager.handleAlarmFire(application, alreadyNotified.id))
 
@@ -363,6 +385,14 @@ class TaskExactAlarmTest {
         assertFalse(TaskReminderManager.handleAlarmFire(application, active.id))
 
         assertTrue(Shadows.shadowOf(notificationManager).allNotifications.isEmpty())
+
+        TaskReminderManager.setRemindersEnabled(application, true)
+        TaskReminderManager.setDefaultReminderEnabled(application, true)
+        assertTrue(TaskReminderManager.handleAlarmFire(application, dateOnly.id))
+        assertNotNull(
+            Shadows.shadowOf(notificationManager)
+                .getNotification(TaskNotificationManager.notificationIdForTask(dateOnly.id))
+        )
     }
 
     @Test
@@ -481,11 +511,19 @@ class TaskExactAlarmTest {
 
             TaskReminderManager.rescheduleAllFutureAlarms(application)
 
-            val scheduledTaskIds = shadowAlarmManager.scheduledAlarms.mapNotNull { alarm ->
+            val scheduledWithDefaultOn = shadowAlarmManager.scheduledAlarms.mapNotNull { alarm ->
                 Shadows.shadowOf(alarm.operation).savedIntent.getStringExtra(TaskReminderManager.EXTRA_TASK_ID)
             }.toSet()
+            assertEquals(setOf("resched-f1", "resched-f2", "resched-date"), scheduledWithDefaultOn)
 
-            assertEquals(setOf("resched-f1", "resched-f2"), scheduledTaskIds)
+            TaskReminderManager.setDefaultReminderEnabled(application, false)
+            TaskReminderManager.rescheduleAllFutureAlarms(application)
+
+            val scheduledWithDefaultOff = shadowAlarmManager.scheduledAlarms.mapNotNull { alarm ->
+                Shadows.shadowOf(alarm.operation).savedIntent.getStringExtra(TaskReminderManager.EXTRA_TASK_ID)
+            }.toSet()
+            assertEquals(setOf("resched-f1", "resched-f2"), scheduledWithDefaultOff)
+
             val legacyInfos = workManager.getWorkInfosByTag(TaskReminderManager.WORK_TAG_TASK_DUE).get()
             assertTrue(legacyInfos.all { it.state == WorkInfo.State.CANCELLED || it.state.isFinished })
         }

@@ -439,7 +439,7 @@ class TaskSnoozeTest {
     }
 
     @Test
-    fun sendTaskDueNotification_addsMaxThreeSnoozeActions_andTestNotificationHasNoActions() {
+    fun sendTaskDueNotification_addsDoneAndFirstTwoSnoozeActions_andTestNotificationHasNoActions() {
         val task = TaskItem(
             id = "notif-snooze-1",
             listId = "list-1",
@@ -449,33 +449,34 @@ class TaskSnoozeTest {
         )
         val shadowNm = Shadows.shadowOf(notificationManager)
 
-        // Default quick options [5, 15, 30, 60] -> capped at 3 actions
+        // Default quick options [5, 15, 30, 60] -> "انجام شد" first + first 2 snooze options (3 actions max)
         assertTrue(TaskNotificationManager.sendTaskDueNotification(application, task, "کار"))
         val posted = shadowNm.getNotification(TaskNotificationManager.notificationIdForTask(task.id))
         assertNotNull(posted)
         assertEquals(3, posted.actions?.size)
-        assertEquals("5 دقیقه", posted.actions[0].title.toString())
-        assertEquals("15 دقیقه", posted.actions[1].title.toString())
-        assertEquals("30 دقیقه", posted.actions[2].title.toString())
+        assertEquals("انجام شد", posted.actions[0].title.toString())
+        assertEquals("5 دقیقه", posted.actions[1].title.toString())
+        assertEquals("15 دقیقه", posted.actions[2].title.toString())
 
-        val action0Shadow = Shadows.shadowOf(posted.actions[0].actionIntent)
-        assertEquals(TaskSnoozeReceiver::class.java.name, action0Shadow.savedIntent.component?.className)
-        assertEquals(TaskSnoozeManager.ACTION_TASK_SNOOZE, action0Shadow.savedIntent.action)
-        assertEquals(task.id, action0Shadow.savedIntent.getStringExtra(TaskSnoozeManager.EXTRA_TASK_ID))
-        assertEquals(5, action0Shadow.savedIntent.getIntExtra(TaskSnoozeManager.EXTRA_SNOOZE_MINUTES, -1))
+        val action1Shadow = Shadows.shadowOf(posted.actions[1].actionIntent)
+        assertEquals(TaskSnoozeReceiver::class.java.name, action1Shadow.savedIntent.component?.className)
+        assertEquals(TaskSnoozeManager.ACTION_TASK_SNOOZE, action1Shadow.savedIntent.action)
+        assertEquals(task.id, action1Shadow.savedIntent.getStringExtra(TaskSnoozeManager.EXTRA_TASK_ID))
+        assertEquals(5, action1Shadow.savedIntent.getIntExtra(TaskSnoozeManager.EXTRA_SNOOZE_MINUTES, -1))
 
         val action2Shadow = Shadows.shadowOf(posted.actions[2].actionIntent)
-        assertEquals(30, action2Shadow.savedIntent.getIntExtra(TaskSnoozeManager.EXTRA_SNOOZE_MINUTES, -1))
+        assertEquals(15, action2Shadow.savedIntent.getIntExtra(TaskSnoozeManager.EXTRA_SNOOZE_MINUTES, -1))
         assertNotNull(posted.contentIntent)
 
-        // Custom 2 options -> 2 actions with formatted labels
+        // Custom 2 options -> "انجام شد" + both formatted labels (3 actions)
         notificationManager.cancelAll()
         TaskSnoozeManager.setQuickOptions(application, listOf(10, 120))
         assertTrue(TaskNotificationManager.sendTaskDueNotification(application, task, "کار"))
         val customPosted = shadowNm.getNotification(TaskNotificationManager.notificationIdForTask(task.id))
-        assertEquals(2, customPosted.actions?.size)
-        assertEquals("10 دقیقه", customPosted.actions[0].title.toString())
-        assertEquals("2 ساعت", customPosted.actions[1].title.toString())
+        assertEquals(3, customPosted.actions?.size)
+        assertEquals("انجام شد", customPosted.actions[0].title.toString())
+        assertEquals("10 دقیقه", customPosted.actions[1].title.toString())
+        assertEquals("2 ساعت", customPosted.actions[2].title.toString())
 
         // Test notification remains action-free
         assertTrue(TaskNotificationManager.sendTestNotification(application))

@@ -55,6 +55,10 @@
         <receiver
             android:name=".util.TaskSnoozeReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name=".util.TaskCompleteReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

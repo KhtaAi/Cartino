@@ -92,6 +92,13 @@ val MIGRATION_9_10 = object : Migration(9, 10) {
     }
 }
 
+val MIGRATION_10_11 = object : Migration(10, 11) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE tasks ADD COLUMN autoCleanMode INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE tasks ADD COLUMN autoCleanValue INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
 @Database(
     entities = [
         BankCard::class,
@@ -105,7 +112,7 @@ val MIGRATION_9_10 = object : Migration(9, 10) {
         TaskList::class,
         TaskItem::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 @TypeConverters(DocumentTypeConverter::class)
@@ -134,7 +141,8 @@ abstract class CartinoDatabase : RoomDatabase() {
                     MIGRATION_6_7,
                     MIGRATION_7_8,
                     MIGRATION_8_9,
-                    MIGRATION_9_10
+                    MIGRATION_9_10,
+                    MIGRATION_10_11
                 )
                 .build()
                 INSTANCE = instance

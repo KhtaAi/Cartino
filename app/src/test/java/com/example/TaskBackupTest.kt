@@ -184,13 +184,13 @@ class TaskBackupTest {
         assertFalse(metadata.first)
         assertFalse(metadata.second)
 
-        // Verify decrypted JSON contains version 4, all task fields, and excludes device prefs
+        // Verify decrypted JSON contains version 5, all task fields, and excludes device prefs
         val decryptedJson = SecurityManager.decryptData(encrypted, password.toCharArray())
         assertFalse(decryptedJson.contains("task_reminders_enabled"))
         assertFalse(decryptedJson.contains("tasks_sort_mode"))
         assertFalse(decryptedJson.contains("task_notified_"))
         val parsedPayload = moshi.adapter(BackupPayload::class.java).fromJson(decryptedJson)!!
-        assertEquals(4, parsedPayload.version)
+        assertEquals(5, parsedPayload.version)
         assertEquals(2, parsedPayload.taskLists.size)
         assertEquals(3, parsedPayload.tasks.size)
 
@@ -285,15 +285,15 @@ class TaskBackupTest {
     @Test
     fun unsupportedVersionAboveCeiling_isRejected() = runBlocking {
         val password = "FutureVersionPass!"
-        val v5Json = """
+        val v6Json = """
             {
-              "version": 5,
+              "version": 6,
               "totpSecret": "",
               "timestamp": 1700000000000,
               "totpRequired": false
             }
         """.trimIndent()
-        val encrypted = SecurityManager.encryptData(v5Json, password.toCharArray())
+        val encrypted = SecurityManager.encryptData(v6Json, password.toCharArray())
 
         var inspectFailed = false
         try {

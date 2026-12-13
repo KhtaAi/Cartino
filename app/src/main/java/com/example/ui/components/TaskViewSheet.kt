@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.automirrored.filled.Notes
 import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.Repeat
@@ -59,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.TaskItem
 import com.example.ui.theme.VazirmatnFontFamily
+import com.example.util.TaskAutoCleanManager
 import com.example.util.TaskRecurrenceManager
 import java.util.Locale
 
@@ -88,8 +90,36 @@ fun TaskViewSheet(
         }
     }
     val hasRecurrence = !task.isSubtask && task.recurrenceType != TaskItem.RECURRENCE_NONE
+    val (cleanAutoCleanMode, cleanAutoCleanValue) = remember(
+        task.isSubtask,
+        task.autoCleanMode,
+        task.autoCleanValue
+    ) {
+        TaskAutoCleanManager.sanitizePolicy(
+            mode = task.autoCleanMode,
+            value = task.autoCleanValue,
+            isSubtask = task.isSubtask
+        )
+    }
+    val autoCleanChipText = when (cleanAutoCleanMode) {
+        TaskItem.AUTO_CLEAN_COUNT -> String.format(
+            Locale.US,
+            "پاک‌سازی خودکار: نگه‌داشتن %d نمونه",
+            cleanAutoCleanValue
+        )
+        TaskItem.AUTO_CLEAN_AGE_DAYS -> String.format(
+            Locale.US,
+            "پاک‌سازی خودکار: حذف پس از %d روز",
+            cleanAutoCleanValue
+        )
+        else -> null
+    }
     val visibleListName = if (showListChip) listName?.trim()?.takeIf { it.isNotEmpty() } else null
-    val hasMetadataChips = cleanDate.isNotEmpty() || formattedTime != null || hasRecurrence || visibleListName != null
+    val hasMetadataChips = cleanDate.isNotEmpty() ||
+        formattedTime != null ||
+        hasRecurrence ||
+        autoCleanChipText != null ||
+        visibleListName != null
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -222,6 +252,39 @@ fun TaskViewSheet(
                                             style = MaterialTheme.typography.labelLarge,
                                             fontWeight = FontWeight.Medium,
                                             color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (autoCleanChipText != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                                    border = BorderStroke(
+                                        0.8.dp,
+                                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)
+                                    ),
+                                    modifier = Modifier
+                                        .semantics(mergeDescendants = true) {}
+                                        .testTag("task_view_autoclean_chip")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.DeleteSweep,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = autoCleanChipText,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer
                                         )
                                     }
                                 }

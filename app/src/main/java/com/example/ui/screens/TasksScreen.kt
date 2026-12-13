@@ -301,6 +301,12 @@ fun TasksScreen(
         onSaveTask = { task ->
             viewModel.addOrUpdateTask(
                 task = task,
+                onAutoCleaned = { cleanedCount ->
+                    if (cleanedCount > 0) {
+                        pendingSnackbarEvent = System.nanoTime() to
+                            String.format(Locale.US, "%d نمونهٔ انجام‌شده پاک شد", cleanedCount)
+                    }
+                },
                 onError = { err -> Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
             )
         },

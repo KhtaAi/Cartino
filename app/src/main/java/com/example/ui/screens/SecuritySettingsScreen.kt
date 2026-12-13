@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SettingsBrightness
 import androidx.compose.material.icons.filled.Shield
@@ -104,10 +105,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.example.ui.CartinoViewModel
+import com.example.ui.components.TaskTimePickerDialog
 import com.example.ui.theme.VazirmatnFontFamily
 import com.example.util.ReminderReliabilityHelper
 import com.example.util.SecurityManager
 import com.example.util.TaskNotificationManager
+import com.example.util.TaskReminderManager
 import com.example.util.TaskSnoozeManager
 import com.example.util.TextPreprocessor
 import com.example.util.findActivity
@@ -141,6 +144,8 @@ fun SecuritySettingsScreen(
     val clipboardAutoClearSeconds by viewModel.clipboardAutoClearSeconds.collectAsState()
     val isTotpEnabled by viewModel.isTotpEnabled.collectAsState()
     val isTaskRemindersEnabled by viewModel.taskRemindersEnabled.collectAsState()
+    val isDefaultReminderEnabled by viewModel.taskDefaultReminderEnabled.collectAsState()
+    val defaultReminderMinutes by viewModel.taskDefaultReminderMinutes.collectAsState()
     val snoozeQuickOptions by viewModel.taskSnoozeQuickOptions.collectAsState()
     val appThemeMode by viewModel.appThemeMode.collectAsState()
     val appAccentPalette by viewModel.appAccentPalette.collectAsState()
@@ -189,6 +194,7 @@ fun SecuritySettingsScreen(
     var showTotpDisableConfirmDialog by remember { mutableStateOf(false) }
     var showBatteryHelpDialog by remember { mutableStateOf(false) }
     var showEditSnoozeOptionsDialog by remember { mutableStateOf(false) }
+    var showDefaultReminderTimePicker by remember { mutableStateOf(false) }
 
     var isIgnoringBattery by remember(context) {
         mutableStateOf(ReminderReliabilityHelper.isIgnoringBatteryOptimizations(context))
@@ -273,6 +279,77 @@ fun SecuritySettingsScreen(
                     onCheckedChange = { viewModel.setTaskRemindersEnabled(it) },
                     modifier = Modifier.testTag("settings_task_reminders_switch")
                 )
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.fillMaxWidth(),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
+
+            // Item 1.5: Default Reminder Time for Date-Only Tasks
+            val formattedDefaultReminderTime = remember(defaultReminderMinutes) {
+                TaskReminderManager.formatMinutesOfDay(defaultReminderMinutes)
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_default_reminder_row"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Schedule,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("یادآور وظایف بدون ساعت", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(
+                            text = if (isDefaultReminderEnabled) {
+                                "اعلان در ساعت پیش‌فرض \u2068$formattedDefaultReminderTime\u2069"
+                            } else {
+                                "برای وظایف بدون ساعت اعلان ارسال نمی‌شود"
+                            },
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { showDefaultReminderTimePicker = true },
+                        enabled = isDefaultReminderEnabled,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_default_reminder_time_button")
+                    ) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = formattedDefaultReminderTime,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    Switch(
+                        checked = isDefaultReminderEnabled,
+                        onCheckedChange = { viewModel.setTaskDefaultReminderEnabled(it) },
+                        modifier = Modifier.testTag("settings_default_reminder_switch")
+                    )
+                }
             }
 
             HorizontalDivider(
@@ -1533,6 +1610,18 @@ fun SecuritySettingsScreen(
                         Text("انصراف")
                     }
                 }
+            }
+        )
+    }
+
+    if (showDefaultReminderTimePicker) {
+        TaskTimePickerDialog(
+            initialHour = defaultReminderMinutes / 60,
+            initialMinute = defaultReminderMinutes % 60,
+            onDismiss = { showDefaultReminderTimePicker = false },
+            onConfirm = { hour, minute ->
+                viewModel.setTaskDefaultReminderMinutes(hour * 60 + minute)
+                showDefaultReminderTimePicker = false
             }
         )
     }

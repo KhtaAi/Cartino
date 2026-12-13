@@ -18,6 +18,10 @@ object TaskReminderManager {
 
     const val PREFS_NAME = "cartino_prefs"
     const val KEY_TASK_REMINDERS_ENABLED = "task_reminders_enabled"
+    const val KEY_DEFAULT_REMINDER_ENABLED = "task_default_reminder_enabled"
+    const val KEY_DEFAULT_REMINDER_MINUTES = "task_default_reminder_minutes"
+    const val DEFAULT_REMINDER_ENABLED = true
+    const val DEFAULT_REMINDER_MINUTES = 540
     const val KEY_TASK_NOTIFIED_PREFIX = "task_notified_"
     const val UNIQUE_WORK_PREFIX = "task_due_"
     const val CATCHUP_UNIQUE_WORK_NAME = "task_due_catchup"
@@ -63,6 +67,59 @@ object TaskReminderManager {
         getPrefs(context).edit().putBoolean(KEY_TASK_REMINDERS_ENABLED, enabled).commit()
     }
 
+    fun isDefaultReminderEnabled(context: Context): Boolean {
+        return getPrefs(context).getBoolean(KEY_DEFAULT_REMINDER_ENABLED, DEFAULT_REMINDER_ENABLED)
+    }
+
+    fun setDefaultReminderEnabled(context: Context, enabled: Boolean) {
+        getPrefs(context).edit().putBoolean(KEY_DEFAULT_REMINDER_ENABLED, enabled).commit()
+    }
+
+    fun getDefaultReminderMinutes(context: Context): Int {
+        val raw = getPrefs(context).getInt(KEY_DEFAULT_REMINDER_MINUTES, DEFAULT_REMINDER_MINUTES)
+        return raw.coerceIn(0, 1439)
+    }
+
+    fun setDefaultReminderMinutes(context: Context, minutes: Int): Int {
+        val clamped = minutes.coerceIn(0, 1439)
+        getPrefs(context).edit().putInt(KEY_DEFAULT_REMINDER_MINUTES, clamped).commit()
+        return clamped
+    }
+
+    fun formatMinutesOfDay(minutes: Int): String {
+        val clamped = minutes.coerceIn(0, 1439)
+        return String.format(java.util.Locale.US, "%02d:%02d", clamped / 60, clamped % 60)
+    }
+
+    /**
+     * Pure helper returning the effective reminder minute-of-day (`0..1439`) for [task]:
+     * - If [task.dueTimeMinutes] is present, returns it when in `0..1439` (else `null`).
+     * - If [task.dueTimeMinutes] is `null` and [defaultReminderEnabled] is `true`, returns
+     *   [defaultReminderMinutes] clamped to `0..1439`.
+     * - If [task.dueTimeMinutes] is `null` and [defaultReminderEnabled] is `false`, returns `null`.
+     */
+    fun effectiveReminderMinutes(
+        task: TaskItem,
+        defaultReminderEnabled: Boolean,
+        defaultReminderMinutes: Int
+    ): Int? {
+        val explicit = task.dueTimeMinutes
+        if (explicit != null) {
+            return explicit.takeIf { it in 0..1439 }
+        }
+        if (!defaultReminderEnabled) return null
+        return defaultReminderMinutes.coerceIn(0, 1439)
+    }
+
+    fun effectiveReminderMinutes(context: Context, task: TaskItem): Int? {
+        val appContext = context.applicationContext
+        return effectiveReminderMinutes(
+            task = task,
+            defaultReminderEnabled = isDefaultReminderEnabled(appContext),
+            defaultReminderMinutes = getDefaultReminderMinutes(appContext)
+        )
+    }
+
     fun isTaskNotified(context: Context, taskId: String): Boolean {
         if (taskId.isBlank()) return false
         return getPrefs(context).getBoolean("$KEY_TASK_NOTIFIED_PREFIX$taskId", false)
@@ -102,21 +159,28 @@ object TaskReminderManager {
     }
 
     /**
-     * Pure selector for catch-up reminders: active, top-level, timed tasks whose due timestamp
-     * is `<= nowMillis` and have not yet been marked notified.
+     * Pure selector for catch-up reminders: active, top-level tasks with an effective reminder time
+     * whose due timestamp is `<= nowMillis` and have not yet been marked notified.
      */
     fun selectDueCatchupTasks(
         tasks: List<TaskItem>,
         nowMillis: Long,
         isAlreadyNotified: (String) -> Boolean,
-        timeZone: TimeZone = TimeZone.getDefault()
+        timeZone: TimeZone = TimeZone.getDefault(),
+        defaultReminderEnabled: Boolean = DEFAULT_REMINDER_ENABLED,
+        defaultReminderMinutes: Int = DEFAULT_REMINDER_MINUTES
     ): List<TaskItem> {
         return tasks.mapNotNull { task ->
             if (task.isCompleted || task.isSubtask) return@mapNotNull null
             if (isAlreadyNotified(task.id)) return@mapNotNull null
+            val effectiveMinutes = effectiveReminderMinutes(
+                task = task,
+                defaultReminderEnabled = defaultReminderEnabled,
+                defaultReminderMinutes = defaultReminderMinutes
+            ) ?: return@mapNotNull null
             val dueMillis = calculateDueEpochMillis(
                 dueDateJalali = task.dueDateJalali,
-                dueTimeMinutes = task.dueTimeMinutes,
+                dueTimeMinutes = effectiveMinutes,
                 timeZone = timeZone
             ) ?: return@mapNotNull null
             if (dueMillis <= nowMillis) task to dueMillis else null
@@ -131,11 +195,14 @@ object TaskReminderManager {
         nowMillis: Long = System.currentTimeMillis(),
         timeZone: TimeZone = TimeZone.getDefault()
     ): List<TaskItem> {
+        val appContext = context.applicationContext
         return selectDueCatchupTasks(
             tasks = tasks,
             nowMillis = nowMillis,
-            isAlreadyNotified = { taskId -> isTaskNotified(context, taskId) },
-            timeZone = timeZone
+            isAlreadyNotified = { taskId -> isTaskNotified(appContext, taskId) },
+            timeZone = timeZone,
+            defaultReminderEnabled = isDefaultReminderEnabled(appContext),
+            defaultReminderMinutes = getDefaultReminderMinutes(appContext)
         )
     }
 
@@ -204,9 +271,10 @@ object TaskReminderManager {
             return false
         }
 
+        val effectiveMinutes = effectiveReminderMinutes(appContext, task)
         val dueMillis = calculateDueEpochMillis(
             dueDateJalali = task.dueDateJalali,
-            dueTimeMinutes = task.dueTimeMinutes,
+            dueTimeMinutes = effectiveMinutes,
             timeZone = timeZone
         )
         if (dueMillis == null) {
@@ -330,12 +398,12 @@ object TaskReminderManager {
         if (!isRemindersEnabled(appContext)) return false
 
         val taskDao = CartinoDatabase.getDatabase(appContext).taskDao()
-        val task = taskDao.getTaskById(taskId)
-        if (task == null ||
-            task.isCompleted ||
+        val task = taskDao.getTaskById(taskId) ?: return false
+        val effectiveMinutes = effectiveReminderMinutes(appContext, task)
+        if (task.isCompleted ||
             task.isSubtask ||
-            task.dueTimeMinutes == null ||
-            task.dueTimeMinutes !in 0..1439 ||
+            effectiveMinutes == null ||
+            effectiveMinutes !in 0..1439 ||
             isTaskNotified(appContext, task.id)
         ) {
             return false

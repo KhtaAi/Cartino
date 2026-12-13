@@ -12,7 +12,15 @@ object SyncLogger {
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
 
-    private val allowedTags = setOf("WEBDAV", "BACKUP", "SYNC", "RESTORE", "LOCAL_BACKUP", "TASK_REMINDER")
+    private val allowedTags = setOf(
+        "WEBDAV",
+        "BACKUP",
+        "SYNC",
+        "RESTORE",
+        "LOCAL_BACKUP",
+        "TASK_REMINDER",
+        "TASK_AUTOCLEAN"
+    )
 
     fun log(tag: String, message: String) {
         val uppercaseTag = tag.uppercase()

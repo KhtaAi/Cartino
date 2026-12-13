@@ -78,6 +78,27 @@ interface TaskDao {
     )
     suspend fun getTasksInScope(listId: String, parentTaskId: String?): List<TaskItem>
 
+    @Query(
+        "SELECT * FROM tasks " +
+            "WHERE listId = :listId " +
+            "AND parentTaskId IS NULL " +
+            "AND recurrenceType = :recurrenceType " +
+            "AND completedAt IS NOT NULL " +
+            "ORDER BY completedAt DESC, updatedAt DESC, createdAt DESC"
+    )
+    suspend fun getCompletedTopLevelTasksByListAndRecurrence(
+        listId: String,
+        recurrenceType: Int
+    ): List<TaskItem>
+
+    @Query(
+        "SELECT * FROM tasks " +
+            "WHERE parentTaskId IS NULL " +
+            "AND completedAt IS NOT NULL " +
+            "AND autoCleanMode = :mode"
+    )
+    suspend fun getCompletedTopLevelTasksByAutoCleanMode(mode: Int): List<TaskItem>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTask(task: TaskItem)
 
@@ -241,5 +262,18 @@ interface TaskDao {
                 insertTasks(nextSubtasks)
             }
         }
+    }
+
+    @Transaction
+    suspend fun deleteCompletedTasksWithSubtasks(taskIds: List<String>): List<String> {
+        val deletedIds = mutableListOf<String>()
+        for (taskId in taskIds) {
+            val target = getTaskById(taskId) ?: continue
+            if (target.parentTaskId != null || target.completedAt == null) continue
+            deleteSubtasksByParentId(target.id)
+            deleteTaskById(target.id)
+            deletedIds.add(target.id)
+        }
+        return deletedIds
     }
 }

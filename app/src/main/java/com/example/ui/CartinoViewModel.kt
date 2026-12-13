@@ -29,6 +29,8 @@ import com.example.util.JalaliCalendarHelper
 import com.example.util.OrphanCleanupResult
 import com.example.util.ParsedCardData
 import com.example.util.SyncLogger
+import com.example.util.TaskAutoCleanManager
+import com.example.util.TaskCompletionManager
 import com.example.util.TaskRecurrenceManager
 import com.example.util.TaskReminderManager
 import com.example.util.TaskSnoozeManager
@@ -514,6 +516,8 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         SyncLogger.log("TOTP", "احراز هویت دو مرحله‌ای (TOTP) غیرفعال شد")
     }
 
+    internal val initialTasksSetupJob: kotlinx.coroutines.Job
+
     init {
         // Clean up legacy passkey preference keys
         safePutEncryptedString("passkey_enabled", "")
@@ -564,11 +568,11 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
-        viewModelScope.launch(Dispatchers.IO) {
+        initialTasksSetupJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 ensureDefaultTaskListInternal()
                 validateInitialActiveTaskListInternal()
-                TaskReminderManager.rescheduleAllFutureAlarms(getApplication())
+                TaskAutoCleanManager.sweepByAge(getApplication())
                 runTaskRemindersCatchupAndRescheduleInternal()
             } catch (e: Throwable) {
                 SyncLogger.log("TASKS", "خطا در آماده‌سازی اولیه وظایف: ${e.message}")
@@ -666,10 +670,8 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
     )
     val taskRemindersEnabled: StateFlow<Boolean> = _taskRemindersEnabled.asStateFlow()
 
-    internal suspend fun setTaskRemindersEnabledInternal(enabled: Boolean) {
-        _taskRemindersEnabled.value = enabled
+    private suspend fun applyTaskRemindersEnabledSideEffects(enabled: Boolean) {
         val app = getApplication<Application>()
-        TaskReminderManager.setRemindersEnabled(app, enabled)
         if (!enabled) {
             val allTaskIds = taskMutationMutex.withLock { taskDao.getAllTasksList().map { it.id } }
             TaskReminderManager.cancelAllTaskReminders(app, allTaskIds)
@@ -679,15 +681,75 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    internal suspend fun setTaskRemindersEnabledInternal(enabled: Boolean) {
+        _taskRemindersEnabled.value = enabled
+        TaskReminderManager.setRemindersEnabled(getApplication(), enabled)
+        applyTaskRemindersEnabledSideEffects(enabled)
+    }
+
     fun setTaskRemindersEnabled(enabled: Boolean) {
         _taskRemindersEnabled.value = enabled
-        val app = getApplication<Application>()
-        TaskReminderManager.setRemindersEnabled(app, enabled)
+        TaskReminderManager.setRemindersEnabled(getApplication(), enabled)
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                setTaskRemindersEnabledInternal(enabled)
+                applyTaskRemindersEnabledSideEffects(enabled)
             } catch (e: Throwable) {
                 SyncLogger.log("TASK_REMINDER", "خطا در تغییر وضعیت یادآور وظایف: ${e.message}")
+            }
+        }
+    }
+
+    private val _taskDefaultReminderEnabled = MutableStateFlow(
+        TaskReminderManager.isDefaultReminderEnabled(application)
+    )
+    val taskDefaultReminderEnabled: StateFlow<Boolean> = _taskDefaultReminderEnabled.asStateFlow()
+
+    private val _taskDefaultReminderMinutes = MutableStateFlow(
+        TaskReminderManager.getDefaultReminderMinutes(application)
+    )
+    val taskDefaultReminderMinutes: StateFlow<Int> = _taskDefaultReminderMinutes.asStateFlow()
+
+    private suspend fun applyDefaultReminderChangeSideEffects() {
+        val app = getApplication<Application>()
+        TaskReminderManager.rescheduleAllFutureAlarms(app)
+        runTaskRemindersCatchupAndRescheduleInternal()
+    }
+
+    internal suspend fun setTaskDefaultReminderEnabledInternal(enabled: Boolean) {
+        _taskDefaultReminderEnabled.value = enabled
+        TaskReminderManager.setDefaultReminderEnabled(getApplication(), enabled)
+        applyDefaultReminderChangeSideEffects()
+    }
+
+    fun setTaskDefaultReminderEnabled(enabled: Boolean) {
+        _taskDefaultReminderEnabled.value = enabled
+        TaskReminderManager.setDefaultReminderEnabled(getApplication(), enabled)
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                applyDefaultReminderChangeSideEffects()
+            } catch (e: Throwable) {
+                SyncLogger.log("TASK_REMINDER", "خطا در تغییر یادآور وظایف بدون ساعت: ${e.message}")
+            }
+        }
+    }
+
+    internal suspend fun setTaskDefaultReminderMinutesInternal(minutes: Int): Int {
+        val validMinutes = minutes.coerceIn(0, 1439)
+        _taskDefaultReminderMinutes.value = validMinutes
+        TaskReminderManager.setDefaultReminderMinutes(getApplication(), validMinutes)
+        applyDefaultReminderChangeSideEffects()
+        return validMinutes
+    }
+
+    fun setTaskDefaultReminderMinutes(minutes: Int) {
+        val validMinutes = minutes.coerceIn(0, 1439)
+        _taskDefaultReminderMinutes.value = validMinutes
+        TaskReminderManager.setDefaultReminderMinutes(getApplication(), validMinutes)
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                applyDefaultReminderChangeSideEffects()
+            } catch (e: Throwable) {
+                SyncLogger.log("TASK_REMINDER", "خطا در تغییر ساعت پیش‌فرض یادآور وظایف: ${e.message}")
             }
         }
     }
@@ -3417,7 +3479,12 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         deleteTaskListCascade(taskList.id, onSuccess, onError)
     }
 
-    internal suspend fun addOrUpdateTaskInternal(task: TaskItem): TaskItem = taskMutationMutex.withLock {
+    internal suspend fun addOrUpdateTaskInternal(task: TaskItem): TaskItem =
+        addOrUpdateTaskWithAutoCleanResultInternal(task).first
+
+    internal suspend fun addOrUpdateTaskWithAutoCleanResultInternal(
+        task: TaskItem
+    ): Pair<TaskItem, Int> = taskMutationMutex.withLock {
         val trimmedTitle = task.title.trim()
         require(trimmedTitle.isNotEmpty()) { "عنوان وظیفه نمی‌تواند خالی باشد" }
 
@@ -3451,6 +3518,8 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
                 dueTimeMinutes = null,
                 recurrenceType = TaskItem.RECURRENCE_NONE,
                 recurrenceInterval = 1,
+                autoCleanMode = TaskItem.AUTO_CLEAN_OFF,
+                autoCleanValue = 0,
                 createdAt = existing?.createdAt ?: task.createdAt,
                 updatedAt = now
             )
@@ -3475,6 +3544,11 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
                 require(task.recurrenceInterval >= 1) { "فاصله تکرار باید حداقل 1 باشد" }
                 task.recurrenceInterval
             }
+            val (cleanAutoCleanMode, cleanAutoCleanValue) = TaskAutoCleanManager.sanitizePolicy(
+                mode = task.autoCleanMode,
+                value = task.autoCleanValue,
+                isSubtask = false
+            )
 
             sanitizedTask = task.copy(
                 listId = targetList.id,
@@ -3485,6 +3559,8 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
                 dueTimeMinutes = timeMinutes,
                 recurrenceType = task.recurrenceType,
                 recurrenceInterval = resolvedInterval,
+                autoCleanMode = cleanAutoCleanMode,
+                autoCleanValue = cleanAutoCleanValue,
                 createdAt = existing?.createdAt ?: task.createdAt,
                 updatedAt = now
             )
@@ -3529,25 +3605,63 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         }
         if (!savedTask.isCompleted &&
             !savedTask.isSubtask &&
-            savedTask.dueTimeMinutes != null &&
+            TaskReminderManager.effectiveReminderMinutes(app, savedTask) != null &&
             TaskReminderManager.isRemindersEnabled(app)
         ) {
             TaskReminderManager.scheduleTaskReminder(app, savedTask)
         } else {
             TaskReminderManager.cancelTaskReminder(app, savedTask.id)
         }
-        savedTask
+
+        val cleanedCount = if (!savedTask.isSubtask) {
+            when (savedTask.autoCleanMode) {
+                TaskItem.AUTO_CLEAN_COUNT -> {
+                    val anchorCompleted = if (savedTask.isCompleted) {
+                        savedTask
+                    } else {
+                        val trimmedSeriesTitle = savedTask.title.trim()
+                        taskDao.getCompletedTopLevelTasksByListAndRecurrence(
+                            listId = savedTask.listId,
+                            recurrenceType = savedTask.recurrenceType
+                        ).firstOrNull { it.title.trim() == trimmedSeriesTitle }
+                            ?.copy(
+                                autoCleanMode = savedTask.autoCleanMode,
+                                autoCleanValue = savedTask.autoCleanValue
+                            )
+                    }
+                    if (anchorCompleted != null) {
+                        TaskAutoCleanManager.pruneByCount(app, anchorCompleted)
+                    } else {
+                        0
+                    }
+                }
+                TaskItem.AUTO_CLEAN_AGE_DAYS -> {
+                    TaskAutoCleanManager.sweepByAge(app)
+                }
+                else -> 0
+            }
+        } else {
+            0
+        }
+
+        savedTask to cleanedCount
     }
 
     fun addOrUpdateTask(
         task: TaskItem,
         onSuccess: (TaskItem) -> Unit = {},
-        onError: (String) -> Unit = {}
+        onError: (String) -> Unit = {},
+        onAutoCleaned: (Int) -> Unit = {}
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val saved = addOrUpdateTaskInternal(task)
-                withContext(Dispatchers.Main) { onSuccess(saved) }
+                val (saved, cleanedCount) = addOrUpdateTaskWithAutoCleanResultInternal(task)
+                withContext(Dispatchers.Main) {
+                    onSuccess(saved)
+                    if (cleanedCount > 0) {
+                        onAutoCleaned(cleanedCount)
+                    }
+                }
             } catch (e: Throwable) {
                 val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در ذخیره وظیفه"
                 withContext(Dispatchers.Main) { onError(msg) }
@@ -3597,107 +3711,11 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         taskId: String,
         todayJalali: String = JalaliCalendarHelper.getCurrentJalaliDate().toString()
     ): Pair<TaskItem, TaskItem?>? = taskMutationMutex.withLock {
-        val existing = taskDao.getTaskById(taskId) ?: return@withLock null
-        val now = System.currentTimeMillis()
-        val wasCompleted = existing.completedAt != null
-        val toggled = existing.copy(
-            completedAt = if (wasCompleted) null else now,
-            updatedAt = now
+        TaskCompletionManager.toggleTaskCompletion(
+            context = getApplication(),
+            taskId = taskId,
+            todayJalali = todayJalali
         )
-
-        var createdNextParent: TaskItem? = null
-        var createdNextSubtasks: List<TaskItem> = emptyList()
-
-        if (!wasCompleted &&
-            existing.parentTaskId == null &&
-            existing.recurrenceType != TaskItem.RECURRENCE_NONE &&
-            JalaliCalendarHelper.isValidJalaliDate(existing.dueDateJalali)
-        ) {
-            val nextDue = TaskRecurrenceManager.calculateNextDueDate(
-                completedDueDateJalali = existing.dueDateJalali,
-                recurrenceType = existing.recurrenceType,
-                recurrenceInterval = existing.recurrenceInterval,
-                todayJalali = todayJalali
-            )
-            if (nextDue != null) {
-                val listTasks = taskDao.getTasksListByListId(existing.listId)
-                val duplicateExists = listTasks.any { candidate ->
-                    candidate.id != existing.id &&
-                        candidate.parentTaskId == null &&
-                        candidate.completedAt == null &&
-                        candidate.title.trim() == existing.title.trim() &&
-                        candidate.recurrenceType == existing.recurrenceType &&
-                        candidate.dueDateJalali == nextDue
-                }
-                if (!duplicateExists) {
-                    val nextSortOrder = listTasks.count { it.parentTaskId == null }
-                    val nextParentId = UUID.randomUUID().toString()
-                    createdNextParent = TaskItem(
-                        id = nextParentId,
-                        listId = existing.listId,
-                        parentTaskId = null,
-                        title = existing.title,
-                        details = existing.details,
-                        dueDateJalali = nextDue,
-                        dueTimeMinutes = existing.dueTimeMinutes,
-                        completedAt = null,
-                        sortOrder = nextSortOrder,
-                        recurrenceType = existing.recurrenceType,
-                        recurrenceInterval = existing.recurrenceInterval.coerceAtLeast(1),
-                        createdAt = now,
-                        updatedAt = now
-                    )
-                    val existingSubtasks = taskDao.getSubtasksListByParentId(existing.id)
-                        .sortedWith(compareBy<TaskItem> { it.sortOrder }.thenBy { it.createdAt })
-                    createdNextSubtasks = existingSubtasks.mapIndexed { index, sub ->
-                        TaskItem(
-                            id = UUID.randomUUID().toString(),
-                            listId = existing.listId,
-                            parentTaskId = nextParentId,
-                            title = sub.title,
-                            details = "",
-                            dueDateJalali = "",
-                            dueTimeMinutes = null,
-                            completedAt = null,
-                            sortOrder = index,
-                            recurrenceType = TaskItem.RECURRENCE_NONE,
-                            recurrenceInterval = 1,
-                            createdAt = now,
-                            updatedAt = now
-                        )
-                    }
-                }
-            }
-        }
-
-        taskDao.completeTaskAndInsertNextOccurrence(
-            completedTask = toggled,
-            nextParentTask = createdNextParent,
-            nextSubtasks = createdNextSubtasks
-        )
-
-        val app = getApplication<Application>()
-        if (toggled.isCompleted) {
-            TaskReminderManager.cancelTaskReminder(app, toggled.id)
-            TaskReminderManager.clearTaskNotified(app, toggled.id)
-            if (createdNextParent != null &&
-                createdNextParent.dueTimeMinutes != null &&
-                TaskReminderManager.isRemindersEnabled(app)
-            ) {
-                TaskReminderManager.clearTaskNotified(app, createdNextParent.id)
-                TaskReminderManager.scheduleTaskReminder(app, createdNextParent)
-            }
-        } else {
-            TaskReminderManager.clearTaskNotified(app, toggled.id)
-            if (!toggled.isSubtask &&
-                toggled.dueTimeMinutes != null &&
-                TaskReminderManager.isRemindersEnabled(app)
-            ) {
-                TaskReminderManager.scheduleTaskReminder(app, toggled)
-            }
-        }
-
-        toggled to createdNextParent
     }
 
     internal suspend fun toggleTaskCompletionInternal(taskId: String): TaskItem? {
@@ -3944,7 +3962,7 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         val app = getApplication<Application>()
         resolvedParents.forEach { restored ->
             if (!restored.isCompleted &&
-                restored.dueTimeMinutes != null &&
+                TaskReminderManager.effectiveReminderMinutes(app, restored) != null &&
                 TaskReminderManager.isRemindersEnabled(app)
             ) {
                 TaskReminderManager.scheduleTaskReminder(app, restored)
