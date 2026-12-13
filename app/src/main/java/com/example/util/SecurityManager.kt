@@ -156,8 +156,10 @@ object SecurityManager {
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title)
             .setSubtitle(subtitle)
-            .setNegativeButtonText("انصراف")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setAllowedAuthenticators(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            )
             .build()
 
         val biometricPrompt = BiometricPrompt(activity, executor, object : BiometricPrompt.AuthenticationCallback() {
@@ -168,12 +170,16 @@ object SecurityManager {
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                 super.onAuthenticationError(errorCode, errString)
-                onError(errString.toString())
+                val message = when (errorCode) {
+                    BiometricPrompt.ERROR_NO_DEVICE_CREDENTIAL,
+                    BiometricPrompt.ERROR_NO_BIOMETRICS -> "قفل صفحه دستگاه تنظیم نشده است"
+                    else -> errString.toString()
+                }
+                onError(message)
             }
 
             override fun onAuthenticationFailed() {
                 super.onAuthenticationFailed()
-                onError("احراز هویت بیومتریک ناموفق بود")
             }
         })
 
