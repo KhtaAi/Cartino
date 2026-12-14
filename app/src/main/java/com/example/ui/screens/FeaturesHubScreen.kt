@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material3.Card
@@ -55,22 +56,28 @@ data class FeatureHubItem(
 fun FeaturesHubScreen(
     documentsCount: Int,
     vaultFilesCount: Int,
+    clipboardItemsCount: Int = 0,
     onOpenDocuments: () -> Unit,
     onOpenVault: () -> Unit,
+    onOpenClipboard: () -> Unit = {},
     modifier: Modifier = Modifier,
     extraItems: List<FeatureHubItem> = emptyList()
 ) {
     val documentsTint = MaterialTheme.colorScheme.secondary
     val vaultTint = MaterialTheme.colorScheme.primary
+    val clipboardTint = MaterialTheme.colorScheme.tertiary
 
     val items = remember(
         documentsCount,
         vaultFilesCount,
+        clipboardItemsCount,
         documentsTint,
         vaultTint,
+        clipboardTint,
         extraItems,
         onOpenDocuments,
-        onOpenVault
+        onOpenVault,
+        onOpenClipboard
     ) {
         listOf(
             FeatureHubItem(
@@ -90,6 +97,15 @@ fun FeaturesHubScreen(
                 iconTint = vaultTint,
                 testTag = "feature_card_vault",
                 onClick = onOpenVault
+            ),
+            FeatureHubItem(
+                id = "clipboard",
+                title = "کلیپ‌بورد",
+                subtitle = "\u2068${String.format(Locale.US, "%d", clipboardItemsCount)}\u2069 آیتم",
+                icon = Icons.Default.ContentPaste,
+                iconTint = clipboardTint,
+                testTag = "feature_card_clipboard",
+                onClick = onOpenClipboard
             )
         ) + extraItems
     }

@@ -57,6 +57,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,6 +76,7 @@ import androidx.compose.ui.unit.sp
 import com.example.ui.components.AddEditCardDialog
 import com.example.ui.screens.CameraOcrScreen
 import com.example.ui.screens.CardsScreen
+import com.example.ui.screens.ClipboardScreen
 import com.example.ui.screens.DocumentsScreen
 import com.example.ui.screens.FeaturesHubScreen
 import com.example.ui.screens.PasswordsScreen
@@ -92,6 +94,7 @@ import com.example.util.ExpiryNotificationManager
 import com.example.util.ExpiryReminderManager
 import com.example.util.TaskNotificationManager
 import com.example.util.TaskReminderManager
+import com.example.util.ClipboardVaultManager
 import com.example.ui.components.JalaliDatePickerDialog
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -114,7 +117,8 @@ enum class CartinoTab(val titleFa: String) {
 enum class FeaturesSubScreen(val titleFa: String) {
     HUB("امکانات"),
     DOCUMENTS("مدارک"),
-    VAULT("صندوق")
+    VAULT("صندوق"),
+    CLIPBOARD("کلیپ‌بورد")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -134,6 +138,7 @@ fun MainScreen(
     val documents by viewModel.allDocuments.collectAsState()
     val documentGroups by viewModel.allDocumentGroups.collectAsState()
     val vaultFiles by viewModel.allVaultFiles.collectAsState()
+    val clipboardPermanentItems by viewModel.allClipboardPermanentItems.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val scannedCardData by viewModel.scannedCardData.collectAsState()
     val isBiometricEnabled by viewModel.isBiometricEnabled.collectAsState()
@@ -376,9 +381,29 @@ fun MainScreen(
                 onBackClick = { isScanningCard = false }
             )
         } else {
+            val unlockedLifecycleOwner = LocalLifecycleOwner.current
+            val currentIsUnlocked by rememberUpdatedState(isUnlocked)
+            DisposableEffect(unlockedLifecycleOwner) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME && currentIsUnlocked) {
+                        ClipboardVaultManager.onAppResumedUnlocked(context)
+                    }
+                }
+                unlockedLifecycleOwner.lifecycle.addObserver(observer)
+                onDispose {
+                    unlockedLifecycleOwner.lifecycle.removeObserver(observer)
+                }
+            }
+
             LaunchedEffect(currentTab) {
                 if (currentTab != CartinoTab.FEATURES) {
                     currentFeatureScreen = FeaturesSubScreen.HUB
+                }
+            }
+
+            LaunchedEffect(currentFeatureScreen) {
+                if (currentFeatureScreen != FeaturesSubScreen.CLIPBOARD) {
+                    viewModel.resetClipboardNavigation()
                 }
             }
 
@@ -521,8 +546,10 @@ fun MainScreen(
                                 FeaturesSubScreen.HUB -> FeaturesHubScreen(
                                     documentsCount = documents.size,
                                     vaultFilesCount = vaultFiles.size,
+                                    clipboardItemsCount = clipboardPermanentItems.size,
                                     onOpenDocuments = { currentFeatureScreen = FeaturesSubScreen.DOCUMENTS },
-                                    onOpenVault = { currentFeatureScreen = FeaturesSubScreen.VAULT }
+                                    onOpenVault = { currentFeatureScreen = FeaturesSubScreen.VAULT },
+                                    onOpenClipboard = { currentFeatureScreen = FeaturesSubScreen.CLIPBOARD }
                                 )
                                 FeaturesSubScreen.DOCUMENTS -> DocumentsScreen(
                                     documents = documents,
@@ -537,6 +564,9 @@ fun MainScreen(
                                     }
                                 )
                                 FeaturesSubScreen.VAULT -> VaultScreen(
+                                    viewModel = viewModel
+                                )
+                                FeaturesSubScreen.CLIPBOARD -> ClipboardScreen(
                                     viewModel = viewModel
                                 )
                             }

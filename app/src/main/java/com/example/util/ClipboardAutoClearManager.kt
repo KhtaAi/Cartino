@@ -14,6 +14,15 @@ object ClipboardAutoClearManager {
     private var job: Job? = null
 
     fun onCopied(context: Context, copiedText: String) {
+        if (copiedText.isNotBlank() &&
+            copiedText.length <= ClipboardVaultManager.MAX_CONTENT_LENGTH &&
+            ClipboardVaultManager.isInAppCopyCaptureEnabled(context)
+        ) {
+            ClipboardVaultManager.recordCopyAsync(
+                context = context,
+                content = copiedText
+            )
+        }
         val prefs = context.applicationContext.getSharedPreferences("cartino_prefs", Context.MODE_PRIVATE)
         val enabled = prefs.getBoolean("clipboard_auto_clear_enabled", true)
         val seconds = prefs.getInt("clipboard_auto_clear_seconds", 15)

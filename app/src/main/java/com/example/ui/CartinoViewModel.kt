@@ -11,6 +11,8 @@ import java.io.File
 import java.util.UUID
 import com.example.data.local.CartinoDatabase
 import com.example.data.model.BankCard
+import com.example.data.model.ClipboardGroup
+import com.example.data.model.ClipboardItem
 import com.example.data.model.DocumentGroup
 import com.example.data.model.DocumentType
 import com.example.data.model.IdentityDocument
@@ -23,11 +25,15 @@ import com.example.data.model.VaultFile
 import com.example.data.model.VaultGroup
 import com.example.util.ArchiveResult
 import com.example.util.BackupSyncManager
+import com.example.util.ClipboardCascadeDeleteResult
+import com.example.util.ClipboardCascadeStats
+import com.example.util.ClipboardVaultManager
 import com.example.util.ExportResult
 import com.example.util.IranianBankHelper
 import com.example.util.JalaliCalendarHelper
 import com.example.util.OrphanCleanupResult
 import com.example.util.ParsedCardData
+import com.example.util.SecurityManager
 import com.example.util.SyncLogger
 import com.example.util.TaskAutoCleanManager
 import com.example.util.TaskCompletionManager
@@ -147,6 +153,25 @@ val VIRTUAL_TASK_LIST_IDS: Set<String> = setOf(
 internal const val PREF_TASKS_ACTIVE_LIST_ID = "tasks_active_list_id"
 internal const val PREF_TASKS_LAST_REAL_LIST_ID = "tasks_last_real_list_id"
 
+enum class ClipboardReturnMode(val prefValue: String) {
+    OFF("OFF"),
+    ONLY_CCB("ONLY_CCB"),
+    ALWAYS("ALWAYS");
+
+    companion object {
+        val DEFAULT = ONLY_CCB
+
+        fun fromPref(value: String?): ClipboardReturnMode {
+            return when (value?.trim()?.uppercase()) {
+                "OFF" -> OFF
+                "ALWAYS" -> ALWAYS
+                "ONLY_CCB" -> ONLY_CCB
+                else -> DEFAULT
+            }
+        }
+    }
+}
+
 class CartinoViewModel(application: Application) : AndroidViewModel(application) {
 
     private val db = CartinoDatabase.getDatabase(application)
@@ -155,6 +180,7 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
     private val passwordDao = db.passwordDao()
     private val vaultDao = db.vaultDao()
     private val taskDao = db.taskDao()
+    private val clipboardDao = db.clipboardDao()
     private val taskMutationMutex = Mutex()
 
     private val plainPrefs = application.getSharedPreferences("cartino_prefs", android.content.Context.MODE_PRIVATE)
@@ -300,6 +326,20 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
 
     val allTaskLists: StateFlow<List<TaskList>> = taskDao.getAllTaskLists()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val allClipboardGroups: StateFlow<List<ClipboardGroup>> = clipboardDao.getAllGroups()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val allClipboardPermanentItems: StateFlow<List<ClipboardItem>> =
+        ClipboardVaultManager.observePermanentItems(clipboardDao)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val recentClipboardItems: StateFlow<List<ClipboardItem>> =
+        ClipboardVaultManager.observeRecentItems(clipboardDao)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _currentClipboardGroupId = MutableStateFlow<String?>(null)
+    val currentClipboardGroupId: StateFlow<String?> = _currentClipboardGroupId.asStateFlow()
 
     private val initialActiveTaskListId: String? =
         plainPrefs.getString(PREF_TASKS_ACTIVE_LIST_ID, null)?.takeIf { it.isNotBlank() }
@@ -654,6 +694,38 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
     )
     val clipboardAutoClearSeconds: StateFlow<Int> = _clipboardAutoClearSeconds.asStateFlow()
 
+    private val _clipboardCaptureInAppCopies = MutableStateFlow(
+        ClipboardVaultManager.isInAppCopyCaptureEnabled(application)
+    )
+    val clipboardCaptureInAppCopies: StateFlow<Boolean> = _clipboardCaptureInAppCopies.asStateFlow()
+
+    private val _clipboardReadSystemOnOpen = MutableStateFlow(
+        ClipboardVaultManager.isReadSystemClipboardOnOpenEnabled(application)
+    )
+    val clipboardReadSystemOnOpen: StateFlow<Boolean> = _clipboardReadSystemOnOpen.asStateFlow()
+
+    private val _clipboardRecentMaxCount = MutableStateFlow(
+        ClipboardVaultManager.getRecentMaxCount(application)
+            .coerceIn(CLIPBOARD_RECENT_MIN_CAP, CLIPBOARD_RECENT_MAX_CAP)
+    )
+    val clipboardRecentMaxCount: StateFlow<Int> = _clipboardRecentMaxCount.asStateFlow()
+
+    private val _clipboardRecentTtlHours = MutableStateFlow(
+        ClipboardVaultManager.getRecentTtlHours(application).let { stored ->
+            if (stored in ALLOWED_CLIPBOARD_TTL_HOURS) {
+                stored
+            } else {
+                ClipboardVaultManager.DEFAULT_RECENT_TTL_HOURS
+            }
+        }
+    )
+    val clipboardRecentTtlHours: StateFlow<Int> = _clipboardRecentTtlHours.asStateFlow()
+
+    private val _clipboardReturnMode = MutableStateFlow(
+        ClipboardReturnMode.fromPref(plainPrefs.getString(PREF_CLIPBOARD_RETURN_MODE, null))
+    )
+    val clipboardReturnMode: StateFlow<ClipboardReturnMode> = _clipboardReturnMode.asStateFlow()
+
     private val _tasksSortMode = MutableStateFlow(
         plainPrefs.getString("tasks_sort_mode", "MANUAL") ?: "MANUAL"
     )
@@ -828,6 +900,37 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         val validSeconds = seconds.coerceIn(1, 3600)
         _clipboardAutoClearSeconds.value = validSeconds
         plainPrefs.edit().putInt("clipboard_auto_clear_seconds", validSeconds).apply()
+    }
+
+    fun setClipboardCaptureInAppCopies(enabled: Boolean) {
+        _clipboardCaptureInAppCopies.value = enabled
+        ClipboardVaultManager.setInAppCopyCaptureEnabled(getApplication(), enabled)
+    }
+
+    fun setClipboardReadSystemOnOpen(enabled: Boolean) {
+        _clipboardReadSystemOnOpen.value = enabled
+        ClipboardVaultManager.setReadSystemClipboardOnOpenEnabled(getApplication(), enabled)
+    }
+
+    fun setClipboardRecentMaxCount(maxCount: Int) {
+        val validCount = maxCount.coerceIn(CLIPBOARD_RECENT_MIN_CAP, CLIPBOARD_RECENT_MAX_CAP)
+        _clipboardRecentMaxCount.value = validCount
+        ClipboardVaultManager.setRecentMaxCount(getApplication(), validCount)
+    }
+
+    fun setClipboardRecentTtlHours(ttlHours: Int) {
+        val validTtl = if (ttlHours in ALLOWED_CLIPBOARD_TTL_HOURS) {
+            ttlHours
+        } else {
+            ClipboardVaultManager.DEFAULT_RECENT_TTL_HOURS
+        }
+        _clipboardRecentTtlHours.value = validTtl
+        ClipboardVaultManager.setRecentTtlHours(getApplication(), validTtl)
+    }
+
+    fun setClipboardReturnMode(mode: ClipboardReturnMode) {
+        _clipboardReturnMode.value = mode
+        plainPrefs.edit().putString(PREF_CLIPBOARD_RETURN_MODE, mode.prefValue).apply()
     }
 
     fun updateSearchQuery(query: String) {
@@ -4069,6 +4172,154 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         if (changed.isNotEmpty()) {
             taskDao.updateTasks(changed)
         }
+    }
+
+    // ==========================================
+    // Clipboard Vault Operations
+    // ==========================================
+
+    fun setCurrentClipboardGroupId(groupId: String?) {
+        _currentClipboardGroupId.value = groupId
+    }
+
+    fun resetClipboardNavigation() {
+        _currentClipboardGroupId.value = null
+    }
+
+    suspend fun getDecryptedClipboardItemById(id: String): ClipboardItem? = withContext(Dispatchers.IO) {
+        ClipboardVaultManager.getDecryptedItemById(clipboardDao, id)
+    }
+
+    fun addOrUpdateClipboardGroup(
+        group: ClipboardGroup,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                clipboardDao.insertGroup(group)
+                withContext(Dispatchers.Main) { onSuccess() }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در ذخیره لیست کلیپ‌بورد"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    fun saveClipboardItem(
+        name: String,
+        content: String,
+        direction: Int,
+        isSensitive: Boolean = false,
+        groupId: String?,
+        editingItem: ClipboardItem? = null,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val trimmedName = name.trim()
+                if (editingItem != null) {
+                    val now = System.currentTimeMillis()
+                    val updated = editingItem.copy(
+                        name = trimmedName,
+                        content = SecurityManager.encryptField(content),
+                        direction = direction,
+                        isSensitive = isSensitive,
+                        contentHash = ClipboardItem.computeContentHash(content),
+                        updatedAt = now
+                    )
+                    clipboardDao.updateItem(updated)
+                } else {
+                    ClipboardVaultManager.savePermanentItem(
+                        dao = clipboardDao,
+                        content = content,
+                        groupId = groupId,
+                        name = trimmedName,
+                        direction = direction,
+                        isSensitive = isSensitive
+                    )
+                }
+                withContext(Dispatchers.Main) { onSuccess() }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در ذخیره آیتم کلیپ‌بورد"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    fun deleteClipboardItem(
+        item: ClipboardItem,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                clipboardDao.deleteItemById(item.id)
+                withContext(Dispatchers.Main) { onSuccess() }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در حذف آیتم کلیپ‌بورد"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    fun saveRecentClipboardItemToGroup(
+        itemId: String,
+        groupId: String?,
+        name: String? = null,
+        onSuccess: (ClipboardItem?) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val saved = ClipboardVaultManager.savePermanent(
+                    dao = clipboardDao,
+                    itemId = itemId,
+                    groupId = groupId,
+                    name = name
+                )
+                withContext(Dispatchers.Main) { onSuccess(saved) }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در انتقال آیتم به لیست"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    suspend fun countClipboardGroupCascadeStats(groupId: String): ClipboardCascadeStats =
+        withContext(Dispatchers.IO) {
+            ClipboardVaultManager.countGroupCascadeStats(clipboardDao, groupId)
+        }
+
+    fun deleteClipboardGroupCascade(
+        group: ClipboardGroup,
+        onSuccess: (ClipboardCascadeDeleteResult) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val allGroups = clipboardDao.getAllGroupsList()
+                val subtreeIds = ClipboardVaultManager.collectGroupSubtreeIds(allGroups, group.id).toSet()
+                val result = ClipboardVaultManager.deleteGroupCascade(clipboardDao, group.id)
+                if (_currentClipboardGroupId.value in subtreeIds) {
+                    _currentClipboardGroupId.value = group.parentGroupId
+                }
+                withContext(Dispatchers.Main) { onSuccess(result) }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در حذف آبشاری لیست"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    companion object {
+        const val CLIPBOARD_VIRTUAL_RECENT_ID = "__clipboard_recent__"
+        const val PREF_CLIPBOARD_RETURN_MODE = "clipboard_return_mode"
+        const val PREF_SETTINGS_CLIPBOARD_EXPANDED = "settings_clipboard_expanded"
+        const val CLIPBOARD_RECENT_MIN_CAP = 5
+        const val CLIPBOARD_RECENT_MAX_CAP = 200
+        val ALLOWED_CLIPBOARD_TTL_HOURS = setOf(1, 24, 168, 0)
     }
 }
 

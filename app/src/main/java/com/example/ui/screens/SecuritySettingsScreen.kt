@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Fingerprint
@@ -105,8 +106,10 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.example.ui.CartinoViewModel
+import com.example.ui.ClipboardReturnMode
 import com.example.ui.components.TaskTimePickerDialog
 import com.example.ui.theme.VazirmatnFontFamily
+import com.example.util.ClipboardVaultManager
 import com.example.util.ReminderReliabilityHelper
 import com.example.util.SecurityManager
 import com.example.util.TaskNotificationManager
@@ -120,8 +123,10 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 private const val PREF_SYNC_SECTION_EXPANDED = "settings_sync_backup_expanded"
+private const val PREF_CLIPBOARD_SECTION_EXPANDED = CartinoViewModel.PREF_SETTINGS_CLIPBOARD_EXPANDED
 
 private sealed interface UpdateCheckState {
     object Idle : UpdateCheckState
@@ -142,6 +147,11 @@ fun SecuritySettingsScreen(
     val isFlagSecureEnabled by viewModel.isFlagSecureEnabled.collectAsState()
     val isClipboardAutoClearEnabled by viewModel.clipboardAutoClearEnabled.collectAsState()
     val clipboardAutoClearSeconds by viewModel.clipboardAutoClearSeconds.collectAsState()
+    val clipboardCaptureInAppCopies by viewModel.clipboardCaptureInAppCopies.collectAsState()
+    val clipboardReadSystemOnOpen by viewModel.clipboardReadSystemOnOpen.collectAsState()
+    val clipboardRecentMaxCount by viewModel.clipboardRecentMaxCount.collectAsState()
+    val clipboardRecentTtlHours by viewModel.clipboardRecentTtlHours.collectAsState()
+    val clipboardReturnMode by viewModel.clipboardReturnMode.collectAsState()
     val isTotpEnabled by viewModel.isTotpEnabled.collectAsState()
     val isTaskRemindersEnabled by viewModel.taskRemindersEnabled.collectAsState()
     val isDefaultReminderEnabled by viewModel.taskDefaultReminderEnabled.collectAsState()
@@ -184,6 +194,16 @@ fun SecuritySettingsScreen(
             }
         }
     )
+
+    var isClipboardSectionExpanded by remember {
+        mutableStateOf(prefs.getBoolean(PREF_CLIPBOARD_SECTION_EXPANDED, true))
+    }
+    val setClipboardSectionExpanded: (Boolean) -> Unit = remember(prefs) {
+        { expanded ->
+            isClipboardSectionExpanded = expanded
+            prefs.edit().putBoolean(PREF_CLIPBOARD_SECTION_EXPANDED, expanded).apply()
+        }
+    }
 
     var isRemindersSectionExpanded by remember { mutableStateOf(true) }
     var isGroup1Expanded by remember { mutableStateOf(false) }
@@ -577,6 +597,231 @@ fun SecuritySettingsScreen(
                         .testTag("settings_snooze_quick_options_edit")
                 ) {
                     Text("ویرایش", fontSize = 12.sp)
+                }
+            }
+        }
+
+        // ==================== GROUP 0.75: کلیپ‌بورد ====================
+        CollapsibleSectionCard(
+            title = "کلیپ‌بورد",
+            icon = Icons.Default.ContentPaste,
+            isExpanded = isClipboardSectionExpanded,
+            onToggle = { setClipboardSectionExpanded(!isClipboardSectionExpanded) },
+            modifier = Modifier.testTag("clipboard_settings_section"),
+            headerModifier = Modifier.testTag("clipboard_settings_section_header")
+        ) {
+            // 1. Capture in-app copies switch
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "ثبت کپی‌های داخل اپ",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = "ذخیره خودکار متن‌های کپی‌شده در بخش کپی‌های اخیر",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = clipboardCaptureInAppCopies,
+                    onCheckedChange = { viewModel.setClipboardCaptureInAppCopies(it) },
+                    modifier = Modifier.testTag("clipboard_settings_record_switch")
+                )
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.fillMaxWidth(),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
+
+            // 2. Read system clipboard on open switch
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "خواندن کلیپ سیستم هنگام باز شدن اپ",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = "در صورت روشن بودن، متن کلیپ‌بورد سیستم پس از احراز هویت ثبت می‌شود",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = clipboardReadSystemOnOpen,
+                    onCheckedChange = { viewModel.setClipboardReadSystemOnOpen(it) },
+                    modifier = Modifier.testTag("clipboard_settings_read_on_open_switch")
+                )
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.fillMaxWidth(),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
+
+            // 3. Recent items cap numeric input (5..200)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "سقف کپی‌های اخیر (\u20685\u2069 تا \u2068200\u2069 مورد)",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                var capInputText by remember(clipboardRecentMaxCount) {
+                    mutableStateOf(String.format(Locale.US, "%d", clipboardRecentMaxCount))
+                }
+                var capError by remember(clipboardRecentMaxCount) { mutableStateOf<String?>(null) }
+
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    OutlinedTextField(
+                        value = capInputText,
+                        onValueChange = { raw ->
+                            val normalized = TextPreprocessor.convertPersianArabicDigitsToEnglish(raw)
+                            capInputText = normalized
+                            val trimmed = normalized.trim()
+                            val parsed = trimmed.toIntOrNull()
+                            when {
+                                trimmed.isEmpty() -> {
+                                    capError = "لطفاً عددی بین \u20685\u2069 تا \u2068200\u2069 وارد کنید"
+                                }
+                                parsed == null -> {
+                                    capError = "فقط عدد صحیح مجاز است"
+                                }
+                                parsed !in CartinoViewModel.CLIPBOARD_RECENT_MIN_CAP..CartinoViewModel.CLIPBOARD_RECENT_MAX_CAP -> {
+                                    capError = "مقدار باید بین \u20685\u2069 تا \u2068200\u2069 باشد"
+                                }
+                                else -> {
+                                    capError = null
+                                    viewModel.setClipboardRecentMaxCount(parsed)
+                                }
+                            }
+                        },
+                        label = { Text("تعداد حداکثر (\u20685\u2069 تا \u2068200\u2069)") },
+                        isError = capError != null,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("clipboard_settings_cap_input")
+                    )
+                }
+
+                if (capError != null) {
+                    Text(
+                        text = capError!!,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("clipboard_settings_cap_error")
+                    )
+                }
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.fillMaxWidth(),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
+
+            // 4. Recent TTL 4-way selector (1h / 24h / 7d / never)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "مدت نگهداری کپی‌های اخیر (TTL)",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                val ttlOptions = listOf(
+                    Triple(1, "\u20681\u2069 ساعت", "clipboard_settings_ttl_1h"),
+                    Triple(24, "\u206824\u2069 ساعت", "clipboard_settings_ttl_24h"),
+                    Triple(168, "\u20687\u2069 روز", "clipboard_settings_ttl_7d"),
+                    Triple(0, "هرگز", "clipboard_settings_ttl_never")
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ttlOptions.forEach { (hours, label, tag) ->
+                        val selected = clipboardRecentTtlHours == hours
+                        FilterChip(
+                            selected = selected,
+                            onClick = { viewModel.setClipboardRecentTtlHours(hours) },
+                            label = {
+                                Text(
+                                    text = label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag(tag)
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.fillMaxWidth(),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
+
+            // 5. Return mode 3-way selector (OFF / ONLY_CCB / ALWAYS)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "بازگشت خودکار پس از کپی",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "تعیین بازگشت به برنامه قبلی پس از کپی آیتم کلیپ‌بورد",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                val returnOptions = listOf(
+                    Triple(ClipboardReturnMode.OFF, "خاموش", "clipboard_settings_return_off"),
+                    Triple(ClipboardReturnMode.ONLY_CCB, "فقط \u2068CCB\u2069", "clipboard_settings_return_only_ccb"),
+                    Triple(ClipboardReturnMode.ALWAYS, "همیشه", "clipboard_settings_return_always")
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    returnOptions.forEach { (mode, label, tag) ->
+                        val selected = clipboardReturnMode == mode
+                        FilterChip(
+                            selected = selected,
+                            onClick = { viewModel.setClipboardReturnMode(mode) },
+                            label = {
+                                Text(
+                                    text = label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag(tag)
+                        )
+                    }
                 }
             }
         }
@@ -1687,6 +1932,7 @@ private fun CollapsibleSectionCard(
     isExpanded: Boolean,
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
+    headerModifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val rotationAngle by animateFloatAsState(
@@ -1713,7 +1959,7 @@ private fun CollapsibleSectionCard(
         ) {
             // Header Row
             Row(
-                modifier = Modifier
+                modifier = headerModifier
                     .fillMaxWidth()
                     .heightIn(min = 56.dp)
                     .clickable(onClick = onToggle)

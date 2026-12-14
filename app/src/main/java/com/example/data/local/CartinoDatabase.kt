@@ -9,6 +9,8 @@ import androidx.room.TypeConverters
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.model.BankCard
+import com.example.data.model.ClipboardGroup
+import com.example.data.model.ClipboardItem
 import com.example.data.model.DocumentGroup
 import com.example.data.model.DocumentType
 import com.example.data.model.GeneratedPasswordHistory
@@ -99,6 +101,17 @@ val MIGRATION_10_11 = object : Migration(10, 11) {
     }
 }
 
+val MIGRATION_11_12 = object : Migration(11, 12) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `clipboard_groups` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `parentGroupId` TEXT, `isFavorite` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `clipboard_items` (`id` TEXT NOT NULL, `groupId` TEXT, `name` TEXT NOT NULL, `content` TEXT NOT NULL, `direction` INTEGER NOT NULL, `isSensitive` INTEGER NOT NULL, `isRecent` INTEGER NOT NULL, `contentHash` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+        )
+    }
+}
+
 @Database(
     entities = [
         BankCard::class,
@@ -110,9 +123,11 @@ val MIGRATION_10_11 = object : Migration(10, 11) {
         VaultGroup::class,
         VaultFile::class,
         TaskList::class,
-        TaskItem::class
+        TaskItem::class,
+        ClipboardGroup::class,
+        ClipboardItem::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = false
 )
 @TypeConverters(DocumentTypeConverter::class)
@@ -122,6 +137,7 @@ abstract class CartinoDatabase : RoomDatabase() {
     abstract fun passwordDao(): PasswordDao
     abstract fun vaultDao(): VaultDao
     abstract fun taskDao(): TaskDao
+    abstract fun clipboardDao(): ClipboardDao
 
     companion object {
         @Volatile
@@ -142,7 +158,8 @@ abstract class CartinoDatabase : RoomDatabase() {
                     MIGRATION_7_8,
                     MIGRATION_8_9,
                     MIGRATION_9_10,
-                    MIGRATION_10_11
+                    MIGRATION_10_11,
+                    MIGRATION_11_12
                 )
                 .build()
                 INSTANCE = instance
