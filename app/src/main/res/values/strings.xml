@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Cartino</string>
+    <string name="notif_action_done">انجام شد</string>
 </resources>

@@ -5,9 +5,14 @@ import android.app.AlarmManager
 import android.app.Application
 import android.app.Notification
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Looper
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.RemoteViews
+import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -383,47 +388,156 @@ class TaskCompleteActionTest {
             dueTimeMinutes = 14 * 60
         )
         val shadowNm = Shadows.shadowOf(notificationManager)
+        val expectedBody = TaskNotificationManager.formatTaskNotificationBody(task, "کار")
 
-        // Default [5, 15, 30, 60] -> "انجام شد", "5 دقیقه", "15 دقیقه" (max 3 actions)
+        // Default [5, 15, 30, 60] -> "انجام شد", "5 دقیقه", "15 دقیقه" in custom RemoteViews (no standard actions)
         assertTrue(TaskNotificationManager.sendTaskDueNotification(application, task, "کار"))
         val posted = shadowNm.getNotification(TaskNotificationManager.notificationIdForTask(task.id))
         assertNotNull(posted)
-        assertEquals(3, posted.actions?.size)
-        assertEquals("انجام شد", posted.actions[0].title.toString())
-        assertEquals("5 دقیقه", posted.actions[1].title.toString())
-        assertEquals("15 دقیقه", posted.actions[2].title.toString())
+        assertTrue(posted.actions == null || posted.actions.isEmpty())
+        assertNotNull(posted.contentView)
+        assertNotNull(posted.headsUpContentView)
+        assertNotNull(posted.bigContentView)
 
-        val doneShadow = Shadows.shadowOf(posted.actions[0].actionIntent)
-        assertEquals(TaskCompleteReceiver::class.java.name, doneShadow.savedIntent.component?.className)
-        assertEquals(TaskCompletionManager.ACTION_TASK_COMPLETE, doneShadow.savedIntent.action)
-        assertEquals(task.id, doneShadow.savedIntent.getStringExtra(TaskCompletionManager.EXTRA_TASK_ID))
+        val collapsedRoot = posted.contentView.apply(application, FrameLayout(application))
+        assertEquals(task.title, collapsedRoot.findViewById<TextView>(R.id.tv_notif_collapsed_title).text.toString())
+        assertEquals(expectedBody, collapsedRoot.findViewById<TextView>(R.id.tv_notif_collapsed_time).text.toString())
 
-        val snooze0Shadow = Shadows.shadowOf(posted.actions[1].actionIntent)
-        assertEquals(TaskSnoozeReceiver::class.java.name, snooze0Shadow.savedIntent.component?.className)
-        assertEquals(5, snooze0Shadow.savedIntent.getIntExtra(TaskSnoozeManager.EXTRA_SNOOZE_MINUTES, -1))
+        val headsupRoot = posted.headsUpContentView.apply(application, FrameLayout(application))
+        assertEquals(task.title, headsupRoot.findViewById<TextView>(R.id.tv_notif_headsup_title).text.toString())
+        val headsupDone = headsupRoot.findViewById<TextView>(R.id.btn_notif_headsup_done)
+        val headsupSnooze1 = headsupRoot.findViewById<TextView>(R.id.btn_notif_headsup_snooze_1)
+        val headsupSnooze2 = headsupRoot.findViewById<TextView>(R.id.btn_notif_headsup_snooze_2)
+        assertEquals(View.VISIBLE, headsupDone.visibility)
+        assertEquals("انجام شد", headsupDone.text.toString())
+        assertEquals(View.VISIBLE, headsupSnooze1.visibility)
+        assertEquals("5 دقیقه", headsupSnooze1.text.toString())
+        assertEquals(View.VISIBLE, headsupSnooze2.visibility)
+        assertEquals("15 دقیقه", headsupSnooze2.text.toString())
 
-        val snooze1Shadow = Shadows.shadowOf(posted.actions[2].actionIntent)
-        assertEquals(15, snooze1Shadow.savedIntent.getIntExtra(TaskSnoozeManager.EXTRA_SNOOZE_MINUTES, -1))
+        val expandedRoot = posted.bigContentView.apply(application, FrameLayout(application))
+        assertEquals(task.title, expandedRoot.findViewById<TextView>(R.id.tv_notif_expanded_title).text.toString())
+        assertEquals(expectedBody, expandedRoot.findViewById<TextView>(R.id.tv_notif_expanded_time).text.toString())
+        val expandedDone = expandedRoot.findViewById<TextView>(R.id.btn_notif_expanded_done)
+        val expandedSnooze1 = expandedRoot.findViewById<TextView>(R.id.btn_notif_expanded_snooze_1)
+        val expandedSnooze2 = expandedRoot.findViewById<TextView>(R.id.btn_notif_expanded_snooze_2)
+        assertEquals(View.VISIBLE, expandedDone.visibility)
+        assertEquals("انجام شد", expandedDone.text.toString())
+        assertEquals(View.VISIBLE, expandedSnooze1.visibility)
+        assertEquals("5 دقیقه", expandedSnooze1.text.toString())
+        assertEquals(View.VISIBLE, expandedSnooze2.visibility)
+        assertEquals("15 دقیقه", expandedSnooze2.text.toString())
+
+        for ((rv, ids) in listOf(
+            posted.headsUpContentView to Triple(R.id.btn_notif_headsup_done, R.id.btn_notif_headsup_snooze_1, R.id.btn_notif_headsup_snooze_2),
+            posted.bigContentView to Triple(R.id.btn_notif_expanded_done, R.id.btn_notif_expanded_snooze_1, R.id.btn_notif_expanded_snooze_2)
+        )) {
+            val donePi = extractClickPendingIntent(rv, ids.first)
+            assertNotNull(donePi)
+            val doneShadow = Shadows.shadowOf(donePi)
+            assertEquals(TaskCompleteReceiver::class.java.name, doneShadow.savedIntent.component?.className)
+            assertEquals(TaskCompletionManager.ACTION_TASK_COMPLETE, doneShadow.savedIntent.action)
+            assertEquals(task.id, doneShadow.savedIntent.getStringExtra(TaskCompletionManager.EXTRA_TASK_ID))
+            assertTrue(doneShadow.requestCode in 0x20000000..0x3FFFFFFF)
+
+            val snooze0Pi = extractClickPendingIntent(rv, ids.second)
+            assertNotNull(snooze0Pi)
+            val snooze0Shadow = Shadows.shadowOf(snooze0Pi)
+            assertEquals(TaskSnoozeReceiver::class.java.name, snooze0Shadow.savedIntent.component?.className)
+            assertEquals(TaskSnoozeManager.ACTION_TASK_SNOOZE, snooze0Shadow.savedIntent.action)
+            assertEquals(task.id, snooze0Shadow.savedIntent.getStringExtra(TaskSnoozeManager.EXTRA_TASK_ID))
+            assertEquals(5, snooze0Shadow.savedIntent.getIntExtra(TaskSnoozeManager.EXTRA_SNOOZE_MINUTES, -1))
+            assertTrue(snooze0Shadow.requestCode >= 0x40000000)
+
+            val snooze1Pi = extractClickPendingIntent(rv, ids.third)
+            assertNotNull(snooze1Pi)
+            val snooze1Shadow = Shadows.shadowOf(snooze1Pi)
+            assertEquals(TaskSnoozeReceiver::class.java.name, snooze1Shadow.savedIntent.component?.className)
+            assertEquals(TaskSnoozeManager.ACTION_TASK_SNOOZE, snooze1Shadow.savedIntent.action)
+            assertEquals(task.id, snooze1Shadow.savedIntent.getStringExtra(TaskSnoozeManager.EXTRA_TASK_ID))
+            assertEquals(15, snooze1Shadow.savedIntent.getIntExtra(TaskSnoozeManager.EXTRA_SNOOZE_MINUTES, -1))
+            assertTrue(snooze1Shadow.requestCode >= 0x40000000)
+        }
 
         // Existing contentIntent for SnoozeDialog preserved
         assertNotNull(posted.contentIntent)
         val contentShadow = Shadows.shadowOf(posted.contentIntent)
+        assertEquals(TaskNotificationManager.notificationIdForTask(task.id), contentShadow.requestCode)
+        assertTrue(contentShadow.savedIntent.getBooleanExtra(TaskNotificationManager.EXTRA_FROM_TASK_NOTIFICATION, false))
+        assertEquals(task.id, contentShadow.savedIntent.getStringExtra(TaskNotificationManager.EXTRA_TASK_ID))
         assertEquals(task.id, contentShadow.savedIntent.getStringExtra(TaskNotificationManager.EXTRA_SNOOZE_TASK_ID))
 
-        // Custom single option [10] -> 2 actions: "انجام شد", "10 دقیقه"
+        // Custom single option [10] -> Done + "10 دقیقه" VISIBLE, second snooze chip GONE with empty text
         notificationManager.cancelAll()
         TaskSnoozeManager.setQuickOptions(application, listOf(10))
         assertTrue(TaskNotificationManager.sendTaskDueNotification(application, task, "کار"))
         val singlePosted = shadowNm.getNotification(TaskNotificationManager.notificationIdForTask(task.id))
-        assertEquals(2, singlePosted.actions?.size)
-        assertEquals("انجام شد", singlePosted.actions[0].title.toString())
-        assertEquals("10 دقیقه", singlePosted.actions[1].title.toString())
+        assertNotNull(singlePosted)
+        assertTrue(singlePosted.actions == null || singlePosted.actions.isEmpty())
+        assertNotNull(singlePosted.headsUpContentView)
+        assertNotNull(singlePosted.bigContentView)
 
-        // Test notification remains action-free
+        val singleHeadsup = singlePosted.headsUpContentView.apply(application, FrameLayout(application))
+        assertEquals(View.VISIBLE, singleHeadsup.findViewById<TextView>(R.id.btn_notif_headsup_done).visibility)
+        assertEquals("انجام شد", singleHeadsup.findViewById<TextView>(R.id.btn_notif_headsup_done).text.toString())
+        assertEquals(View.VISIBLE, singleHeadsup.findViewById<TextView>(R.id.btn_notif_headsup_snooze_1).visibility)
+        assertEquals("10 دقیقه", singleHeadsup.findViewById<TextView>(R.id.btn_notif_headsup_snooze_1).text.toString())
+        assertEquals(View.GONE, singleHeadsup.findViewById<TextView>(R.id.btn_notif_headsup_snooze_2).visibility)
+        assertEquals("", singleHeadsup.findViewById<TextView>(R.id.btn_notif_headsup_snooze_2).text.toString())
+
+        val singleExpanded = singlePosted.bigContentView.apply(application, FrameLayout(application))
+        assertEquals(View.VISIBLE, singleExpanded.findViewById<TextView>(R.id.btn_notif_expanded_done).visibility)
+        assertEquals("انجام شد", singleExpanded.findViewById<TextView>(R.id.btn_notif_expanded_done).text.toString())
+        assertEquals(View.VISIBLE, singleExpanded.findViewById<TextView>(R.id.btn_notif_expanded_snooze_1).visibility)
+        assertEquals("10 دقیقه", singleExpanded.findViewById<TextView>(R.id.btn_notif_expanded_snooze_1).text.toString())
+        assertEquals(View.GONE, singleExpanded.findViewById<TextView>(R.id.btn_notif_expanded_snooze_2).visibility)
+        assertEquals("", singleExpanded.findViewById<TextView>(R.id.btn_notif_expanded_snooze_2).text.toString())
+
+        // Test notification remains action-free and without custom RemoteViews
         assertTrue(TaskNotificationManager.sendTestNotification(application))
         val testPosted = shadowNm.getNotification(TaskNotificationManager.TEST_NOTIFICATION_ID)
         assertNotNull(testPosted)
         assertTrue(testPosted.actions == null || testPosted.actions.isEmpty())
+        assertNull(testPosted.contentView)
+        assertNull(testPosted.headsUpContentView)
+        assertNull(testPosted.bigContentView)
+    }
+
+    private fun extractClickPendingIntent(remoteViews: RemoteViews, viewId: Int): PendingIntent? {
+        val actions = readField<List<*>?>(remoteViews, "mActions") ?: return null
+        for (action in actions) {
+            if (action == null) continue
+            val nested = readField<RemoteViews?>(action, "mNestedViews")
+            if (nested != null) {
+                extractClickPendingIntent(nested, viewId)?.let { return it }
+            }
+            val actionViewId = readField<Int?>(action, "viewId")
+            if (actionViewId == viewId) {
+                val directPi = readField<PendingIntent?>(action, "pendingIntent")
+                if (directPi != null) return directPi
+                val response = readField<Any?>(action, "mResponse")
+                if (response != null) {
+                    val responsePi = readField<PendingIntent?>(response, "mPendingIntent")
+                    if (responsePi != null) return responsePi
+                }
+            }
+        }
+        return null
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> readField(target: Any, fieldName: String): T? {
+        var clazz: Class<*>? = target.javaClass
+        while (clazz != null) {
+            try {
+                val field = clazz.getDeclaredField(fieldName)
+                field.isAccessible = true
+                return field.get(target) as? T
+            } catch (_: NoSuchFieldException) {
+                clazz = clazz.superclass
+            }
+        }
+        return null
     }
 
     @Test

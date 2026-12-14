@@ -7,4 +7,12 @@
     <color name="teal_700">#FF018786</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+
+    <!-- Cartino Task Notification Colors (Light) -->
+    <color name="notif_primary_btn_bg">#FFF59E0B</color>
+    <color name="notif_primary_btn_text">#FF1E1000</color>
+    <color name="notif_chip_bg">#FFE8EEF5</color>
+    <color name="notif_chip_text">#FF0F172A</color>
+    <color name="notif_title_text">#FF0F172A</color>
+    <color name="notif_subtitle_text">#FF64748B</color>
 </resources>

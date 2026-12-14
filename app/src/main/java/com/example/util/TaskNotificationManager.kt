@@ -10,10 +10,13 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
+import android.view.View
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
+import com.example.R
 import com.example.data.model.TaskItem
 import com.example.data.model.TaskList
 import java.util.Locale
@@ -127,50 +130,79 @@ object TaskNotificationManager {
             val bodyText = formatTaskNotificationBody(task, listName)
             val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
 
+            val packageName = context.packageName
+            val collapsedView = RemoteViews(packageName, R.layout.notification_task_due_collapsed).apply {
+                setTextViewText(R.id.tv_notif_collapsed_title, task.title)
+                setTextViewText(R.id.tv_notif_collapsed_time, bodyText)
+            }
+            val headsupView = RemoteViews(packageName, R.layout.notification_task_due_headsup).apply {
+                setTextViewText(R.id.tv_notif_headsup_title, task.title)
+            }
+            val expandedView = RemoteViews(packageName, R.layout.notification_task_due_expanded).apply {
+                setTextViewText(R.id.tv_notif_expanded_title, task.title)
+                setTextViewText(R.id.tv_notif_expanded_time, bodyText)
+            }
+
+            val doneLabel = context.getString(R.string.notif_action_done)
+            val completeIntent = TaskCompletionManager.buildCompletePendingIntent(
+                context = context,
+                taskId = task.id
+            )
+            if (completeIntent != null) {
+                headsupView.setTextViewText(R.id.btn_notif_headsup_done, doneLabel)
+                headsupView.setOnClickPendingIntent(R.id.btn_notif_headsup_done, completeIntent)
+                expandedView.setTextViewText(R.id.btn_notif_expanded_done, doneLabel)
+                expandedView.setOnClickPendingIntent(R.id.btn_notif_expanded_done, completeIntent)
+            } else {
+                headsupView.setViewVisibility(R.id.btn_notif_headsup_done, View.GONE)
+                expandedView.setViewVisibility(R.id.btn_notif_expanded_done, View.GONE)
+            }
+
+            val snoozeOptions = TaskSnoozeManager.getQuickOptions(context)
+                .take((TaskSnoozeManager.MAX_NOTIFICATION_ACTIONS - 1).coerceAtLeast(0))
+
+            val snoozeSlots = listOf(
+                R.id.btn_notif_headsup_snooze_1 to R.id.btn_notif_expanded_snooze_1,
+                R.id.btn_notif_headsup_snooze_2 to R.id.btn_notif_expanded_snooze_2
+            )
+            snoozeSlots.forEachIndexed { index, (headsupBtnId, expandedBtnId) ->
+                val minutes = snoozeOptions.getOrNull(index)
+                val actionIntent = minutes?.let {
+                    TaskSnoozeManager.buildSnoozePendingIntent(
+                        context = context,
+                        taskId = task.id,
+                        minutes = it
+                    )
+                }
+                if (minutes != null && actionIntent != null) {
+                    val actionLabel = TaskSnoozeManager.formatSnoozeDurationLabel(minutes)
+                    headsupView.setViewVisibility(headsupBtnId, View.VISIBLE)
+                    headsupView.setTextViewText(headsupBtnId, actionLabel)
+                    headsupView.setOnClickPendingIntent(headsupBtnId, actionIntent)
+
+                    expandedView.setViewVisibility(expandedBtnId, View.VISIBLE)
+                    expandedView.setTextViewText(expandedBtnId, actionLabel)
+                    expandedView.setOnClickPendingIntent(expandedBtnId, actionIntent)
+                } else {
+                    headsupView.setViewVisibility(headsupBtnId, View.GONE)
+                    expandedView.setViewVisibility(expandedBtnId, View.GONE)
+                }
+            }
+
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(context.applicationInfo.icon)
                 .setContentTitle(task.title)
                 .setContentText(bodyText)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
+                .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+                .setCustomContentView(collapsedView)
+                .setCustomHeadsUpContentView(headsupView)
+                .setCustomBigContentView(expandedView)
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
                 .setSound(soundUri)
                 .setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
-
-            TaskCompletionManager.buildCompletePendingIntent(
-                context = context,
-                taskId = task.id
-            )?.let { completeIntent ->
-                builder.addAction(
-                    NotificationCompat.Action.Builder(
-                        android.R.drawable.checkbox_on_background,
-                        TaskCompletionManager.COMPLETE_ACTION_LABEL,
-                        completeIntent
-                    ).build()
-                )
-            }
-
-            TaskSnoozeManager.getQuickOptions(context)
-                .take((TaskSnoozeManager.MAX_NOTIFICATION_ACTIONS - 1).coerceAtLeast(0))
-                .forEach { minutes ->
-                    val actionIntent = TaskSnoozeManager.buildSnoozePendingIntent(
-                        context = context,
-                        taskId = task.id,
-                        minutes = minutes
-                    )
-                    if (actionIntent != null) {
-                        val actionLabel = TaskSnoozeManager.formatSnoozeDurationLabel(minutes)
-                        builder.addAction(
-                            NotificationCompat.Action.Builder(
-                                android.R.drawable.ic_popup_reminder,
-                                actionLabel,
-                                actionIntent
-                            ).build()
-                        )
-                    }
-                }
 
             managerCompat.notify(notificationId, builder.build())
             true
