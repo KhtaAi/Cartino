@@ -107,7 +107,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.example.ui.CartinoViewModel
 import com.example.ui.ClipboardReturnMode
+import com.example.ui.components.ClipboardBackupDialogsHost
+import com.example.ui.components.ClipboardBackupSectionCard
 import com.example.ui.components.TaskTimePickerDialog
+import com.example.ui.components.rememberClipboardBackupController
 import com.example.ui.theme.VazirmatnFontFamily
 import com.example.util.ClipboardVaultManager
 import com.example.util.ReminderReliabilityHelper
@@ -195,6 +198,15 @@ fun SecuritySettingsScreen(
         }
     )
 
+    val clipboardBackupController = rememberClipboardBackupController(
+        viewModel = viewModel,
+        onEnsureExpanded = {
+            if (!isSyncSectionExpanded) {
+                setSyncSectionExpanded(true)
+            }
+        }
+    )
+
     var isClipboardSectionExpanded by remember {
         mutableStateOf(prefs.getBoolean(PREF_CLIPBOARD_SECTION_EXPANDED, true))
     }
@@ -253,6 +265,10 @@ fun SecuritySettingsScreen(
             SyncBackupSectionContent(
                 viewModel = viewModel,
                 controller = syncBackupController
+            )
+            ClipboardBackupSectionCard(
+                viewModel = viewModel,
+                controller = clipboardBackupController
             )
         }
 
@@ -1873,6 +1889,7 @@ fun SecuritySettingsScreen(
 
     // Hoisted Sync & Backup Dialogs at Screen level
     SyncBackupDialogsHost(controller = syncBackupController)
+    ClipboardBackupDialogsHost(controller = clipboardBackupController)
 }
 
 internal fun validateSnoozeQuickOptionsCsv(raw: String): Pair<List<Int>?, String?> {

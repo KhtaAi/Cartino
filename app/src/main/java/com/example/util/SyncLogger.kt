@@ -18,6 +18,7 @@ object SyncLogger {
         "SYNC",
         "RESTORE",
         "LOCAL_BACKUP",
+        "CLIPBOARD_BACKUP",
         "TASK_REMINDER",
         "TASK_AUTOCLEAN"
     )

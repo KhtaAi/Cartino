@@ -25,8 +25,13 @@ import com.example.data.model.VaultFile
 import com.example.data.model.VaultGroup
 import com.example.util.ArchiveResult
 import com.example.util.BackupSyncManager
+import com.example.util.ClipboardBackupManager
+import com.example.util.ClipboardBackupPayload
 import com.example.util.ClipboardCascadeDeleteResult
 import com.example.util.ClipboardCascadeStats
+import com.example.util.ClipboardConflictInfo
+import com.example.util.ClipboardMergeStrategy
+import com.example.util.ClipboardRestoreReport
 import com.example.util.ClipboardVaultManager
 import com.example.util.ExportResult
 import com.example.util.IranianBankHelper
@@ -87,6 +92,13 @@ sealed class SyncUiState {
     data class Progress(val current: Int, val total: Int, val message: String = "") : SyncUiState()
     data class Success(val message: String) : SyncUiState()
     data class Error(val message: String) : SyncUiState()
+}
+
+sealed class ClipboardBackupUiState {
+    object Idle : ClipboardBackupUiState()
+    object Loading : ClipboardBackupUiState()
+    data class Success(val message: String) : ClipboardBackupUiState()
+    data class Error(val message: String) : ClipboardBackupUiState()
 }
 
 data class PasswordImportReport(
@@ -725,6 +737,19 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         ClipboardReturnMode.fromPref(plainPrefs.getString(PREF_CLIPBOARD_RETURN_MODE, null))
     )
     val clipboardReturnMode: StateFlow<ClipboardReturnMode> = _clipboardReturnMode.asStateFlow()
+
+    private val _clipboardBackupUiState = MutableStateFlow<ClipboardBackupUiState>(ClipboardBackupUiState.Idle)
+    val clipboardBackupUiState: StateFlow<ClipboardBackupUiState> = _clipboardBackupUiState.asStateFlow()
+
+    private val _clipboardBackupIncludeRecent = MutableStateFlow(
+        plainPrefs.getBoolean(PREF_CLIPBOARD_BACKUP_INCLUDE_RECENT, true)
+    )
+    val clipboardBackupIncludeRecent: StateFlow<Boolean> = _clipboardBackupIncludeRecent.asStateFlow()
+
+    private val _lastClipboardBackupTimestamp = MutableStateFlow(
+        plainPrefs.getLong(PREF_LAST_CLIP_BACKUP_TIMESTAMP, 0L)
+    )
+    val lastClipboardBackupTimestamp: StateFlow<Long> = _lastClipboardBackupTimestamp.asStateFlow()
 
     private val _tasksSortMode = MutableStateFlow(
         plainPrefs.getString("tasks_sort_mode", "MANUAL") ?: "MANUAL"
@@ -4313,10 +4338,283 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setClipboardBackupIncludeRecent(enabled: Boolean) {
+        _clipboardBackupIncludeRecent.value = enabled
+        plainPrefs.edit().putBoolean(PREF_CLIPBOARD_BACKUP_INCLUDE_RECENT, enabled).apply()
+    }
+
+    fun resetClipboardBackupState() {
+        _clipboardBackupUiState.value = ClipboardBackupUiState.Idle
+    }
+
+    fun setClipboardBackupError(message: String) {
+        _clipboardBackupUiState.value = ClipboardBackupUiState.Error(message)
+    }
+
+    fun exportClipboardBackupToUri(
+        uri: Uri,
+        password: String,
+        includeRecent: Boolean = _clipboardBackupIncludeRecent.value,
+        onSuccess: (ClipboardBackupPayload) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _clipboardBackupUiState.value = ClipboardBackupUiState.Loading
+            val appContext = getApplication<Application>().applicationContext
+            val effectivePassword = ClipboardBackupManager.resolveEffectivePassword(
+                context = appContext,
+                explicitPassword = password,
+                masterPasswordFallback = _masterEncryptionPassword.value
+            )
+            val passwordChars = effectivePassword.toCharArray()
+            try {
+                ClipboardBackupManager.validateExportPassword(passwordChars)
+                val payload = withContext(Dispatchers.IO) {
+                    ClipboardBackupManager.createBackupToUri(
+                        context = appContext,
+                        targetUri = uri,
+                        password = passwordChars,
+                        includeRecent = includeRecent
+                    )
+                }
+                val now = System.currentTimeMillis()
+                plainPrefs.edit().putLong(PREF_LAST_CLIP_BACKUP_TIMESTAMP, now).commit()
+                _lastClipboardBackupTimestamp.value = now
+                val itemCount = payload.items.size
+                val groupCount = payload.groups.size
+                SyncLogger.log(
+                    "CLIPBOARD_BACKUP",
+                    "پشتیبان کلیپ‌بورد با \u2068$groupCount\u2069 لیست و \u2068$itemCount\u2069 آیتم ساخته شد"
+                )
+                val successMsg = "فایل پشتیبان کلیپ‌بورد با \u2068$itemCount\u2069 آیتم ذخیره شد"
+                _clipboardBackupUiState.value = ClipboardBackupUiState.Success(successMsg)
+                onSuccess(payload)
+            } catch (t: Throwable) {
+                val msg = t.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "خطا در ساخت فایل پشتیبان کلیپ‌بورد"
+                SyncLogger.log("CLIPBOARD_BACKUP", "خطا در ساخت پشتیبان کلیپ‌بورد: $msg")
+                _clipboardBackupUiState.value = ClipboardBackupUiState.Error(msg)
+                onError(msg)
+            } finally {
+                passwordChars.fill('\u0000')
+            }
+        }
+    }
+
+    fun restoreClipboardBackupFromUri(
+        uri: Uri,
+        password: String,
+        strategy: ClipboardMergeStrategy = ClipboardMergeStrategy.SKIP,
+        onConflict: (suspend (ClipboardConflictInfo) -> ClipboardMergeStrategy)? = null,
+        onSuccess: (ClipboardRestoreReport) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _clipboardBackupUiState.value = ClipboardBackupUiState.Loading
+            val appContext = getApplication<Application>().applicationContext
+            val effectivePassword = ClipboardBackupManager.resolveEffectivePassword(
+                context = appContext,
+                explicitPassword = password,
+                masterPasswordFallback = _masterEncryptionPassword.value
+            )
+            val passwordChars = effectivePassword.toCharArray()
+            try {
+                if (effectivePassword.isBlank()) {
+                    throw IllegalArgumentException("لطفاً کلمه عبور رمزنگاری پشتیبان‌گیری را وارد کنید یا در تنظیمات ثبت کنید")
+                }
+                if (passwordChars.size < ClipboardBackupManager.MIN_PASSWORD_LENGTH) {
+                    throw IllegalArgumentException(
+                        "کلمه عبور پشتیبان‌گیری کلیپ‌بورد باید حداقل \u2068${ClipboardBackupManager.MIN_PASSWORD_LENGTH}\u2069 کاراکتر باشد"
+                    )
+                }
+                val report = withContext(Dispatchers.IO) {
+                    ClipboardBackupManager.restoreClipboardBackup(
+                        context = appContext,
+                        sourceUri = uri,
+                        password = passwordChars,
+                        strategy = strategy,
+                        onConflict = onConflict
+                    )
+                }
+                SyncLogger.log(
+                    "CLIPBOARD_BACKUP",
+                    "بازیابی کلیپ‌بورد تکمیل شد: " +
+                        "لیست جدید=\u2068${report.newGroups}\u2069، " +
+                        "لیست منطبق=\u2068${report.reusedGroups}\u2069، " +
+                        "آیتم جدید=\u2068${report.newItems}\u2069، " +
+                        "ردشده=\u2068${report.skippedItems}\u2069، " +
+                        "جایگزین=\u2068${report.replacedItems}\u2069، " +
+                        "تغییرنام=\u2068${report.renamedItems}\u2069، " +
+                        "اخیر=\u2068${report.recentRestored}\u2069"
+                )
+                val restoredTotal = report.newItems + report.replacedItems + report.renamedItems + report.recentRestored
+                val summaryMsg = "بازیابی کلیپ‌بورد با موفقیت انجام شد (\u2068$restoredTotal\u2069 آیتم)"
+                _clipboardBackupUiState.value = ClipboardBackupUiState.Success(summaryMsg)
+                onSuccess(report)
+            } catch (t: Throwable) {
+                val msg = t.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "خطا در بازیابی فایل پشتیبان کلیپ‌بورد"
+                SyncLogger.log("CLIPBOARD_BACKUP", "خطا در بازیابی پشتیبان کلیپ‌بورد: $msg")
+                _clipboardBackupUiState.value = ClipboardBackupUiState.Error(msg)
+                onError(msg)
+            } finally {
+                passwordChars.fill('\u0000')
+            }
+        }
+    }
+
+    fun validateClipboardWebDavConfig(): String? {
+        return runCatching {
+            ClipboardBackupManager.validateWebDavConfig(_webDavConfig.value)
+        }.exceptionOrNull()?.let { err ->
+            err.localizedMessage?.takeIf { it.isNotBlank() }
+                ?: "اطلاعات اتصال WebDAV کامل یا معتبر نیست؛ لطفاً تنظیمات WebDAV را بررسی کنید"
+        }
+    }
+
+    fun exportClipboardBackupToWebDav(
+        password: String,
+        includeRecent: Boolean = _clipboardBackupIncludeRecent.value,
+        onSuccess: (ClipboardBackupPayload) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _clipboardBackupUiState.value = ClipboardBackupUiState.Loading
+            val appContext = getApplication<Application>().applicationContext
+            val config = _webDavConfig.value
+            val effectivePassword = ClipboardBackupManager.resolveEffectivePassword(
+                context = appContext,
+                explicitPassword = password,
+                masterPasswordFallback = _masterEncryptionPassword.value
+            )
+            val passwordChars = effectivePassword.toCharArray()
+            try {
+                ClipboardBackupManager.validateWebDavConfig(config)
+                ClipboardBackupManager.validateExportPassword(passwordChars)
+                val payload = withContext(Dispatchers.IO) {
+                    ClipboardBackupManager.uploadClipboardBackupToWebDav(
+                        context = appContext,
+                        config = config,
+                        password = passwordChars,
+                        includeRecent = includeRecent
+                    )
+                }
+                val now = System.currentTimeMillis()
+                plainPrefs.edit().putLong(PREF_LAST_CLIP_BACKUP_TIMESTAMP, now).commit()
+                _lastClipboardBackupTimestamp.value = now
+                val itemCount = payload.items.size
+                val successMsg = "فایل پشتیبان کلیپ‌بورد با \u2068$itemCount\u2069 آیتم در سرور WebDAV ذخیره شد"
+                _clipboardBackupUiState.value = ClipboardBackupUiState.Success(successMsg)
+                onSuccess(payload)
+            } catch (t: Throwable) {
+                val msg = t.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "خطا در ارسال فایل پشتیبان کلیپ‌بورد به سرور WebDAV"
+                SyncLogger.log("CLIPBOARD_BACKUP", "خطا در آپلود WebDAV کلیپ‌بورد: $msg")
+                _clipboardBackupUiState.value = ClipboardBackupUiState.Error(msg)
+                onError(msg)
+            } finally {
+                passwordChars.fill('\u0000')
+            }
+        }
+    }
+
+    fun downloadClipboardBackupFromWebDav(
+        onDownloaded: (File) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _clipboardBackupUiState.value = ClipboardBackupUiState.Loading
+            val appContext = getApplication<Application>().applicationContext
+            val config = _webDavConfig.value
+            try {
+                ClipboardBackupManager.validateWebDavConfig(config)
+                val tempFile = withContext(Dispatchers.IO) {
+                    ClipboardBackupManager.downloadClipboardBackupToTempFile(
+                        context = appContext,
+                        config = config
+                    )
+                }
+                _clipboardBackupUiState.value = ClipboardBackupUiState.Idle
+                onDownloaded(tempFile)
+            } catch (t: Throwable) {
+                val msg = t.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "خطا در دریافت فایل پشتیبان کلیپ‌بورد از سرور WebDAV"
+                SyncLogger.log("CLIPBOARD_BACKUP", "خطا در دریافت WebDAV کلیپ‌بورد: $msg")
+                _clipboardBackupUiState.value = ClipboardBackupUiState.Error(msg)
+                onError(msg)
+            }
+        }
+    }
+
+    fun restoreClipboardBackupFromTempFile(
+        tempFile: File,
+        password: String,
+        strategy: ClipboardMergeStrategy = ClipboardMergeStrategy.SKIP,
+        onConflict: (suspend (ClipboardConflictInfo) -> ClipboardMergeStrategy)? = null,
+        onSuccess: (ClipboardRestoreReport) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _clipboardBackupUiState.value = ClipboardBackupUiState.Loading
+            val appContext = getApplication<Application>().applicationContext
+            val effectivePassword = ClipboardBackupManager.resolveEffectivePassword(
+                context = appContext,
+                explicitPassword = password,
+                masterPasswordFallback = _masterEncryptionPassword.value
+            )
+            val passwordChars = effectivePassword.toCharArray()
+            try {
+                if (effectivePassword.isBlank()) {
+                    throw IllegalArgumentException("لطفاً کلمه عبور رمزنگاری پشتیبان‌گیری را وارد کنید یا در تنظیمات ثبت کنید")
+                }
+                if (passwordChars.size < ClipboardBackupManager.MIN_PASSWORD_LENGTH) {
+                    throw IllegalArgumentException(
+                        "کلمه عبور پشتیبان‌گیری کلیپ‌بورد باید حداقل \u2068${ClipboardBackupManager.MIN_PASSWORD_LENGTH}\u2069 کاراکتر باشد"
+                    )
+                }
+                val report = withContext(Dispatchers.IO) {
+                    ClipboardBackupManager.restoreClipboardBackup(
+                        context = appContext,
+                        sourceUri = Uri.fromFile(tempFile),
+                        password = passwordChars,
+                        strategy = strategy,
+                        onConflict = onConflict
+                    )
+                }
+                SyncLogger.log(
+                    "CLIPBOARD_BACKUP",
+                    "بازیابی WebDAV کلیپ‌بورد تکمیل شد: " +
+                        "لیست جدید=\u2068${report.newGroups}\u2069، " +
+                        "لیست منطبق=\u2068${report.reusedGroups}\u2069، " +
+                        "آیتم جدید=\u2068${report.newItems}\u2069، " +
+                        "ردشده=\u2068${report.skippedItems}\u2069، " +
+                        "جایگزین=\u2068${report.replacedItems}\u2069، " +
+                        "تغییرنام=\u2068${report.renamedItems}\u2069، " +
+                        "اخیر=\u2068${report.recentRestored}\u2069"
+                )
+                val restoredTotal = report.newItems + report.replacedItems + report.renamedItems + report.recentRestored
+                val summaryMsg = "بازیابی کلیپ‌بورد از WebDAV با موفقیت انجام شد (\u2068$restoredTotal\u2069 آیتم)"
+                _clipboardBackupUiState.value = ClipboardBackupUiState.Success(summaryMsg)
+                onSuccess(report)
+            } catch (t: Throwable) {
+                val msg = t.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "خطا در بازیابی فایل پشتیبان کلیپ‌بورد از WebDAV"
+                SyncLogger.log("CLIPBOARD_BACKUP", "خطا در بازیابی WebDAV کلیپ‌بورد: $msg")
+                _clipboardBackupUiState.value = ClipboardBackupUiState.Error(msg)
+                onError(msg)
+            } finally {
+                passwordChars.fill('\u0000')
+                tempFile.delete()
+            }
+        }
+    }
+
     companion object {
         const val CLIPBOARD_VIRTUAL_RECENT_ID = "__clipboard_recent__"
         const val PREF_CLIPBOARD_RETURN_MODE = "clipboard_return_mode"
         const val PREF_SETTINGS_CLIPBOARD_EXPANDED = "settings_clipboard_expanded"
+        const val PREF_CLIPBOARD_BACKUP_INCLUDE_RECENT = "clipboard_backup_include_recent"
+        const val PREF_LAST_CLIP_BACKUP_TIMESTAMP = "last_clip_backup_timestamp"
         const val CLIPBOARD_RECENT_MIN_CAP = 5
         const val CLIPBOARD_RECENT_MAX_CAP = 200
         val ALLOWED_CLIPBOARD_TTL_HOURS = setOf(1, 24, 168, 0)
