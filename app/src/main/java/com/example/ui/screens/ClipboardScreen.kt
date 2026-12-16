@@ -19,18 +19,23 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Folder
@@ -46,7 +51,10 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
@@ -55,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -68,10 +77,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.model.ClipboardGroup
 import com.example.data.model.ClipboardItem
 import com.example.ui.CartinoViewModel
@@ -80,6 +96,7 @@ import com.example.ui.components.AddClipboardListDialog
 import com.example.ui.components.AddEditClipboardItemSheet
 import com.example.ui.components.ClipboardGroupItem
 import com.example.ui.components.ClipboardItemRow
+import com.example.ui.theme.VazirmatnFontFamily
 import com.example.util.ClipboardAutoClearManager
 import com.example.util.ClipboardCascadeStats
 import com.example.util.ClipboardVaultManager
@@ -147,6 +164,7 @@ internal fun ClipboardScreenContent(
     var deleteCascadeStats by remember { mutableStateOf<ClipboardCascadeStats?>(null) }
     var showAddItemSheet by remember { mutableStateOf(false) }
     var itemToEdit by remember { mutableStateOf<ClipboardItem?>(null) }
+    var itemToView by remember { mutableStateOf<ClipboardItem?>(null) }
     var itemToSavePermanent by remember { mutableStateOf<ClipboardItem?>(null) }
 
     LaunchedEffect(isRecentView) {
@@ -178,6 +196,10 @@ internal fun ClipboardScreenContent(
         } else {
             viewModel.setCurrentClipboardGroupId(currentGroup?.parentGroupId)
         }
+    }
+
+    BackHandler(enabled = itemToView != null) {
+        itemToView = null
     }
 
     val breadcrumbGroups = remember(groups, currentGroupId, isRecentView) {
@@ -233,6 +255,15 @@ internal fun ClipboardScreenContent(
             val decrypted = viewModel.getDecryptedClipboardItemById(item.id) ?: item.decrypted()
             withContext(Dispatchers.Main) {
                 itemToEdit = decrypted
+            }
+        }
+    }
+
+    val openItemForView: (ClipboardItem) -> Unit = { item ->
+        scope.launch {
+            val decrypted = viewModel.getDecryptedClipboardItemById(item.id) ?: item.decrypted()
+            withContext(Dispatchers.Main) {
+                itemToView = decrypted
             }
         }
     }
@@ -309,7 +340,8 @@ internal fun ClipboardScreenContent(
                                         }
                                     )
                                 },
-                                onSavePermanentClick = { itemToSavePermanent = item }
+                                onSavePermanentClick = { itemToSavePermanent = item },
+                                onViewClick = { openItemForView(item) }
                             )
                         }
                     }
@@ -356,7 +388,8 @@ internal fun ClipboardScreenContent(
                                     }
                                 )
                             },
-                            onSavePermanentClick = null
+                            onSavePermanentClick = null,
+                            onViewClick = { openItemForView(item) }
                         )
                     }
 
@@ -482,6 +515,21 @@ internal fun ClipboardScreenContent(
                     }
                 )
             }
+        )
+    }
+
+    // Fullscreen Item Content Viewer
+    itemToView?.let { target ->
+        ClipboardItemViewerDialog(
+            item = target,
+            onDirectionChange = { newDirection ->
+                if (newDirection != target.direction) {
+                    itemToView = target.copy(direction = newDirection)
+                    viewModel.updateClipboardItemDirection(target.id, newDirection)
+                }
+            },
+            onCopyClick = { copyItemToClipboard(target) },
+            onDismiss = { itemToView = null }
         )
     }
 
@@ -984,4 +1032,312 @@ private fun ClipboardGroupPickerDialog(
             }
         }
     )
+}
+
+@Composable
+private fun ClipboardItemViewerDialog(
+    item: ClipboardItem,
+    onDirectionChange: (Int) -> Unit,
+    onCopyClick: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val displayTitle = remember(item.name, item.content, item.isSensitive) {
+        when {
+            item.name.isNotBlank() -> item.name
+            item.isSensitive -> "آیتم محرمانه"
+            else -> item.content.trim().lineSequence().firstOrNull()?.takeIf { it.isNotBlank() } ?: "آیتم کلیپ‌بورد"
+        }
+    }
+
+    val directionLabel = when (item.direction) {
+        ClipboardItem.DIRECTION_RTL -> "\u2068RTL\u2069"
+        ClipboardItem.DIRECTION_LTR -> "\u2068LTR\u2069"
+        else -> "خودکار"
+    }
+
+    val contentLayoutDirection = remember(item.direction, item.content) {
+        when (item.direction) {
+            ClipboardItem.DIRECTION_RTL -> LayoutDirection.Rtl
+            ClipboardItem.DIRECTION_LTR -> LayoutDirection.Ltr
+            else -> detectAutoLayoutDirection(item.content)
+        }
+    }
+
+    val contentTextDirection = when (item.direction) {
+        ClipboardItem.DIRECTION_RTL -> TextDirection.Rtl
+        ClipboardItem.DIRECTION_LTR -> TextDirection.Ltr
+        else -> TextDirection.Content
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = false
+        )
+    ) {
+        CompositionLocalProvider(
+            LocalLayoutDirection provides LayoutDirection.Rtl,
+            LocalTextStyle provides TextStyle(fontFamily = VazirmatnFontFamily)
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("clipboard_viewer_dialog"),
+                color = MaterialTheme.colorScheme.background
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .safeDrawingPadding()
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 1.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = displayTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("clipboard_viewer_title")
+                            )
+                            IconButton(
+                                onClick = onDismiss,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("clipboard_viewer_close")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "بستن",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.16f))
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                                modifier = Modifier.testTag("clipboard_viewer_direction_chip")
+                            ) {
+                                Text(
+                                    text = "جهت: $directionLabel",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                            ) {
+                                Text(
+                                    text = "\u2068${String.format(Locale.US, "%d", item.content.length)}\u2069 کاراکتر",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ViewerDirectionOptionPill(
+                                label = "خودکار",
+                                selected = item.direction == ClipboardItem.DIRECTION_AUTO,
+                                onClick = { onDirectionChange(ClipboardItem.DIRECTION_AUTO) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("clipboard_viewer_direction_auto")
+                            )
+                            ViewerDirectionOptionPill(
+                                label = "\u2068RTL\u2069",
+                                selected = item.direction == ClipboardItem.DIRECTION_RTL,
+                                onClick = { onDirectionChange(ClipboardItem.DIRECTION_RTL) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("clipboard_viewer_direction_rtl")
+                            )
+                            ViewerDirectionOptionPill(
+                                label = "\u2068LTR\u2069",
+                                selected = item.direction == ClipboardItem.DIRECTION_LTR,
+                                onClick = { onDirectionChange(ClipboardItem.DIRECTION_LTR) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("clipboard_viewer_direction_ltr")
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                1.dp,
+                                MaterialTheme.colorScheme.outline.copy(alpha = 0.22f)
+                            ),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(16.dp)
+                            ) {
+                                CompositionLocalProvider(
+                                    LocalLayoutDirection provides contentLayoutDirection
+                                ) {
+                                    SelectionContainer {
+                                        Text(
+                                            text = item.content,
+                                            style = MaterialTheme.typography.bodyLarge.copy(
+                                                fontFamily = VazirmatnFontFamily,
+                                                textDirection = contentTextDirection
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("clipboard_viewer_content")
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 1.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.16f))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                            ) {
+                                Button(
+                                    onClick = onCopyClick,
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.primary
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("clipboard_viewer_copy")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentCopy,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "کپی",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ViewerDirectionOptionPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        },
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+            }
+        ),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                color = if (selected) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+        }
+    }
+}
+
+private fun detectAutoLayoutDirection(content: String): LayoutDirection {
+    for (ch in content) {
+        when (Character.getDirectionality(ch)) {
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT -> return LayoutDirection.Ltr
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC -> return LayoutDirection.Rtl
+        }
+    }
+    return LayoutDirection.Rtl
 }

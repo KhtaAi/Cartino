@@ -331,7 +331,7 @@ class ClipboardVaultManagerTest {
     @Test
     fun preferences_haveExpectedDefaults_andInAppCaptureToggleGatesRecordCopy() = runBlocking {
         assertTrue(ClipboardVaultManager.isInAppCopyCaptureEnabled(context))
-        assertFalse(ClipboardVaultManager.isReadSystemClipboardOnOpenEnabled(context))
+        assertTrue(ClipboardVaultManager.isReadSystemClipboardOnOpenEnabled(context))
         assertEquals(25, ClipboardVaultManager.getRecentMaxCount(context))
         assertEquals(24, ClipboardVaultManager.getRecentTtlHours(context))
 

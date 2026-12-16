@@ -6,16 +6,26 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.ResolvedTextDirection
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.CartinoDatabase
 import com.example.data.model.ClipboardGroup
@@ -31,6 +41,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -506,5 +517,464 @@ class ClipboardScreenTest {
         composeTestRule.waitForIdle()
         assertNull(viewModel.currentClipboardGroupId.value)
         composeTestRule.onNodeWithTag("clipboard_recent_row").assertIsDisplayed()
+    }
+
+    private fun readTextLayoutResult(testTag: String, useUnmergedTree: Boolean = false): TextLayoutResult {
+        val node = composeTestRule.onNodeWithTag(testTag, useUnmergedTree = useUnmergedTree).fetchSemanticsNode()
+        val results = mutableListOf<TextLayoutResult>()
+        val action = node.config[SemanticsActions.GetTextLayoutResult]
+        val succeeded = action.action?.invoke(results) ?: false
+        assertTrue("GetTextLayoutResult failed for $testTag", succeeded && results.isNotEmpty())
+        return results.first()
+    }
+
+    @Test
+    fun itemRow_displaysFullLongNameWithoutEllipsis(): Unit = runBlocking {
+        val longName = "این یک نام بسیار طولانی برای آیتم کلیپ‌بورد است که باید به‌صورت کامل در چندین خط بدون هیچ برش و نقطه‌چین نمایش داده شود — " +
+            "Long Clipboard Item Title Segment One Segment Two Segment Three Segment Four Segment Five Segment Six Segment Seven Segment Eight Segment Nine Segment Ten"
+        val saved = ClipboardVaultManager.savePermanentItem(
+            dao = db.clipboardDao(),
+            content = "short-content",
+            groupId = null,
+            name = longName
+        )!!
+
+        composeTestRule.setContent {
+            CartinoTheme {
+                ClipboardScreen(viewModel = viewModel)
+            }
+        }
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_item_title_${saved.id}", useUnmergedTree = true).assertIsDisplayed()
+            }.isSuccess
+        }
+
+        composeTestRule.onNodeWithTag("clipboard_item_title_${saved.id}", useUnmergedTree = true).assertTextEquals(longName)
+        val layoutResult = readTextLayoutResult("clipboard_item_title_${saved.id}", useUnmergedTree = true)
+        val diag = "lines=${layoutResult.lineCount}, maxLines=${layoutResult.layoutInput.maxLines}, overflow=${layoutResult.layoutInput.overflow}, hasOverflow=${layoutResult.hasVisualOverflow}"
+        assertEquals(diag, Int.MAX_VALUE, layoutResult.layoutInput.maxLines)
+        assertNotEquals(diag, TextOverflow.Ellipsis, layoutResult.layoutInput.overflow)
+        assertFalse(diag, layoutResult.hasVisualOverflow)
+        assertFalse(diag, layoutResult.isLineEllipsized(layoutResult.lineCount - 1))
+    }
+
+    @Test
+    fun itemMenu_hasViewOptionForPermanentAndRecentItems_andOpensFullscreenViewer(): Unit = runBlocking {
+        val perm = ClipboardVaultManager.savePermanentItem(
+            dao = db.clipboardDao(),
+            content = "FULL_PERM_LINE_1\nFULL_PERM_LINE_2",
+            groupId = null,
+            name = "آیتم دائمی"
+        )!!
+        val recent = ClipboardVaultManager.recordCopy(
+            dao = db.clipboardDao(),
+            content = "RECENT_FULL_CONTENT_XYZ",
+            name = "کپی اخیر تست"
+        )!!
+
+        composeTestRule.setContent {
+            CartinoTheme {
+                ClipboardScreen(viewModel = viewModel)
+            }
+        }
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_item_menu_${perm.id}").assertIsDisplayed()
+            }.isSuccess
+        }
+
+        // Permanent item menu -> View opens fullscreen viewer without copying to clipboard
+        composeTestRule.onNodeWithTag("clipboard_item_menu_${perm.id}").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clipboard_item_view_${perm.id}").assertIsDisplayed()
+        composeTestRule.onNodeWithText("نمایش").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_view_${perm.id}").performClick()
+
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_viewer_dialog").assertIsDisplayed()
+            }.isSuccess
+        }
+        composeTestRule.onNodeWithTag("clipboard_viewer_title").assertTextEquals("آیتم دائمی")
+        composeTestRule.onNodeWithTag("clipboard_viewer_content").assertTextEquals("FULL_PERM_LINE_1\nFULL_PERM_LINE_2")
+        assertEquals("", systemClipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty())
+
+        composeTestRule.onNodeWithTag("clipboard_viewer_close").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clipboard_viewer_dialog").assertDoesNotExist()
+
+        // Recent item menu -> View opens fullscreen viewer as well
+        composeTestRule.onNodeWithTag("clipboard_recent_row").performClick()
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_item_menu_${recent.id}").assertIsDisplayed()
+            }.isSuccess
+        }
+
+        composeTestRule.onNodeWithTag("clipboard_item_menu_${recent.id}").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clipboard_item_view_${recent.id}").performClick()
+
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_viewer_dialog").assertIsDisplayed()
+            }.isSuccess
+        }
+        composeTestRule.onNodeWithTag("clipboard_viewer_content").assertTextEquals("RECENT_FULL_CONTENT_XYZ")
+    }
+
+    @Test
+    fun viewer_displaysFullDecryptedContent_evenForSensitiveItem_whileListStaysMasked(): Unit = runBlocking {
+        val secretContent = "SECRET_LINE_1\nSECRET_LINE_2\nSECRET_TOKEN_999"
+        val sensitive = ClipboardVaultManager.savePermanentItem(
+            dao = db.clipboardDao(),
+            content = secretContent,
+            groupId = null,
+            name = "آیتم محرمانه",
+            isSensitive = true
+        )!!
+
+        composeTestRule.setContent {
+            CartinoTheme {
+                ClipboardScreen(viewModel = viewModel)
+            }
+        }
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_item_${sensitive.id}").assertIsDisplayed()
+            }.isSuccess
+        }
+
+        // List preview stays masked
+        composeTestRule.onNodeWithText("••••••••").assertIsDisplayed()
+        assertEquals(0, composeTestRule.onAllNodesWithText(secretContent).fetchSemanticsNodes().size)
+
+        // Open fullscreen viewer via View option -> unmasked full decrypted content shown
+        composeTestRule.onNodeWithTag("clipboard_item_menu_${sensitive.id}").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clipboard_item_view_${sensitive.id}").performClick()
+
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_viewer_dialog").assertIsDisplayed()
+            }.isSuccess
+        }
+        composeTestRule.onNodeWithTag("clipboard_viewer_content").assertTextEquals(secretContent)
+    }
+
+    @Test
+    fun viewer_appliesSavedDirection_rtlLtrAndAuto(): Unit = runBlocking {
+        val rtlItem = ClipboardVaultManager.savePermanentItem(
+            dao = db.clipboardDao(),
+            content = "Mixed English Start محتوای راست به چپ",
+            groupId = null,
+            name = "آیتم راست‌به‌چپ",
+            direction = ClipboardItem.DIRECTION_RTL
+        )!!
+        val ltrItem = ClipboardVaultManager.savePermanentItem(
+            dao = db.clipboardDao(),
+            content = "متن فارسی با جهت چپ‌به‌راست",
+            groupId = null,
+            name = "آیتم چپ‌به‌راست",
+            direction = ClipboardItem.DIRECTION_LTR
+        )!!
+        val autoLtrItem = ClipboardVaultManager.savePermanentItem(
+            dao = db.clipboardDao(),
+            content = "https://cartino.example.com/auto-ltr",
+            groupId = null,
+            name = "آیتم خودکار انگلیسی",
+            direction = ClipboardItem.DIRECTION_AUTO
+        )!!
+        val autoRtlItem = ClipboardVaultManager.savePermanentItem(
+            dao = db.clipboardDao(),
+            content = "سلام متن خودکار فارسی",
+            groupId = null,
+            name = "آیتم خودکار فارسی",
+            direction = ClipboardItem.DIRECTION_AUTO
+        )!!
+
+        composeTestRule.setContent {
+            CartinoTheme {
+                ClipboardScreen(viewModel = viewModel)
+            }
+        }
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_list").performScrollToNode(hasTestTag("clipboard_item_menu_${rtlItem.id}"))
+                composeTestRule.onNodeWithTag("clipboard_item_menu_${rtlItem.id}").assertIsDisplayed()
+            }.isSuccess
+        }
+
+        fun openViewerAndReadLayout(itemId: String): TextLayoutResult {
+            composeTestRule.onNodeWithTag("clipboard_list").performScrollToNode(hasTestTag("clipboard_item_menu_${itemId}"))
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("clipboard_item_menu_${itemId}").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("clipboard_item_view_${itemId}").performClick()
+            composeTestRule.waitUntil(5000) {
+                runCatching {
+                    composeTestRule.onNodeWithTag("clipboard_viewer_content").assertIsDisplayed()
+                }.isSuccess
+            }
+            val layout = readTextLayoutResult("clipboard_viewer_content")
+            composeTestRule.onNodeWithTag("clipboard_viewer_close").performClick()
+            composeTestRule.waitForIdle()
+            return layout
+        }
+
+        val rtlLayout = openViewerAndReadLayout(rtlItem.id)
+        assertEquals(TextDirection.Rtl, rtlLayout.layoutInput.style.textDirection)
+        assertEquals(LayoutDirection.Rtl, rtlLayout.layoutInput.layoutDirection)
+        assertEquals(ResolvedTextDirection.Rtl, rtlLayout.getParagraphDirection(0))
+
+        val ltrLayout = openViewerAndReadLayout(ltrItem.id)
+        assertEquals(TextDirection.Ltr, ltrLayout.layoutInput.style.textDirection)
+        assertEquals(LayoutDirection.Ltr, ltrLayout.layoutInput.layoutDirection)
+        assertEquals(ResolvedTextDirection.Ltr, ltrLayout.getParagraphDirection(0))
+
+        val autoLtrLayout = openViewerAndReadLayout(autoLtrItem.id)
+        assertEquals(TextDirection.Content, autoLtrLayout.layoutInput.style.textDirection)
+        assertEquals(LayoutDirection.Ltr, autoLtrLayout.layoutInput.layoutDirection)
+        assertEquals(ResolvedTextDirection.Ltr, autoLtrLayout.getParagraphDirection(0))
+
+        val autoRtlLayout = openViewerAndReadLayout(autoRtlItem.id)
+        assertEquals(TextDirection.Content, autoRtlLayout.layoutInput.style.textDirection)
+        assertEquals(LayoutDirection.Rtl, autoRtlLayout.layoutInput.layoutDirection)
+        assertEquals(ResolvedTextDirection.Rtl, autoRtlLayout.getParagraphDirection(0))
+    }
+
+    @Test
+    fun viewer_copyButtonCopiesFullContentToSystemClipboardAndShowsToast(): Unit = runBlocking {
+        val fullContent = "COPY_FROM_VIEWER_2026\nSECOND_LINE"
+        val saved = ClipboardVaultManager.savePermanentItem(
+            dao = db.clipboardDao(),
+            content = fullContent,
+            groupId = null,
+            name = "آیتم کپی از نمایشگر"
+        )!!
+
+        composeTestRule.setContent {
+            CartinoTheme {
+                ClipboardScreen(viewModel = viewModel)
+            }
+        }
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_item_menu_${saved.id}").assertIsDisplayed()
+            }.isSuccess
+        }
+
+        composeTestRule.onNodeWithTag("clipboard_item_menu_${saved.id}").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clipboard_item_view_${saved.id}").performClick()
+
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_viewer_copy").assertIsDisplayed()
+            }.isSuccess
+        }
+        assertEquals("", systemClipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty())
+
+        composeTestRule.onNodeWithTag("clipboard_viewer_copy").performClick()
+        composeTestRule.waitUntil(5000) {
+            ShadowLooper.idleMainLooper()
+            ShadowToast.getTextOfLatestToast() != null
+        }
+        ClipboardVaultManager.awaitPendingJobsForTesting()
+
+        assertEquals(fullContent, systemClipboard.primaryClip?.getItemAt(0)?.text?.toString())
+        assertEquals("در کلیپ‌بورد کپی شد", ShadowToast.getTextOfLatestToast())
+    }
+
+    @Test
+    fun viewer_closeButtonAndSystemBackDismissOnlyViewerAndStayOnClipboardScreen(): Unit = runBlocking {
+        val group = ClipboardGroup(id = "grp_viewer", name = "لیست داخلی", parentGroupId = null)
+        db.clipboardDao().insertGroup(group)
+        val item = ClipboardVaultManager.savePermanentItem(
+            dao = db.clipboardDao(),
+            content = "INSIDE_SUBGROUP_CONTENT",
+            groupId = group.id,
+            name = "آیتم زیرلیست"
+        )!!
+
+        var backDispatcher: OnBackPressedDispatcher? = null
+        composeTestRule.setContent {
+            backDispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+            CartinoTheme {
+                MainScreen(viewModel = viewModel)
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        // Navigate into Features -> Clipboard -> Subgroup
+        composeTestRule.onNodeWithTag("nav_tab_features").performClick()
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("feature_card_clipboard").assertIsDisplayed()
+            }.isSuccess
+        }
+        composeTestRule.onNodeWithTag("feature_card_clipboard").performClick()
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_group_${group.id}").assertIsDisplayed()
+            }.isSuccess
+        }
+        composeTestRule.onNodeWithTag("clipboard_group_${group.id}").performClick()
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_item_menu_${item.id}").assertIsDisplayed()
+            }.isSuccess
+        }
+
+        // Open viewer and dismiss via Close button -> stays in Clipboard subgroup
+        composeTestRule.onNodeWithTag("clipboard_item_menu_${item.id}").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clipboard_item_view_${item.id}").performClick()
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_viewer_dialog").assertIsDisplayed()
+            }.isSuccess
+        }
+
+        composeTestRule.onNodeWithTag("clipboard_viewer_close").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clipboard_viewer_dialog").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("features_top_bar_title").assertTextEquals("کلیپ‌بورد")
+        composeTestRule.onNodeWithTag("clipboard_breadcrumb_group_${group.id}").assertIsDisplayed()
+
+        // Re-open viewer and dismiss via System Back -> closes ONLY viewer and stays in Clipboard subgroup
+        composeTestRule.onNodeWithTag("clipboard_item_menu_${item.id}").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clipboard_item_view_${item.id}").performClick()
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_viewer_dialog").assertIsDisplayed()
+            }.isSuccess
+        }
+
+        composeTestRule.runOnUiThread {
+            backDispatcher?.onBackPressed()
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clipboard_viewer_dialog").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("features_top_bar_title").assertTextEquals("کلیپ‌بورد")
+        composeTestRule.onNodeWithTag("clipboard_breadcrumb_group_${group.id}").assertIsDisplayed()
+    }
+
+    @Test
+    fun addItemSheet_longContentOver10000Chars_savesWithoutLengthError(): Unit = runBlocking {
+        val longContent = "متن بلند فارسی و انگلیسی ".repeat(500) // > 12,000 chars
+        assertTrue(longContent.length > 10_000)
+
+        composeTestRule.setContent {
+            CartinoTheme {
+                ClipboardScreen(viewModel = viewModel)
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("clipboard_fab").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clipboard_fab_new_item").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("clipboard_item_name_input").performScrollTo().performTextInput("آیتم طولانی")
+        composeTestRule.onNodeWithTag("clipboard_item_content_input").performScrollTo().performTextReplacement(longContent)
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("clipboard_item_content_error").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("clipboard_item_save").performClick()
+
+        composeTestRule.waitUntil(5000) {
+            runBlocking { db.clipboardDao().getAllPermanentItemsList().size == 1 }
+        }
+
+        val saved = db.clipboardDao().getAllPermanentItemsList().single()
+        assertEquals("آیتم طولانی", saved.name)
+        assertEquals(longContent, saved.decrypted().content)
+    }
+
+    @Test
+    fun viewer_liveDirectionSelector_updatesRenderLiveAndPersistsWithoutMutatingOtherFields(): Unit = runBlocking {
+        val fixedTimestamp = 1_700_000_000_000L
+        val recentContent = "Mixed Start محتوای راست به چپ"
+        val recentItem = ClipboardVaultManager.recordCopy(
+            dao = db.clipboardDao(),
+            content = recentContent,
+            name = "آیتم اخیر زنده",
+            direction = ClipboardItem.DIRECTION_AUTO,
+            isSensitive = false,
+            nowMillis = fixedTimestamp
+        )!!
+        val originalHash = recentItem.contentHash
+        val originalUpdatedAt = recentItem.updatedAt
+
+        composeTestRule.setContent {
+            CartinoTheme {
+                ClipboardScreen(viewModel = viewModel)
+            }
+        }
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_recent_row").assertIsDisplayed()
+            }.isSuccess
+        }
+
+        composeTestRule.onNodeWithTag("clipboard_recent_row").performClick()
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_item_menu_${recentItem.id}").assertIsDisplayed()
+            }.isSuccess
+        }
+
+        composeTestRule.onNodeWithTag("clipboard_item_menu_${recentItem.id}").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clipboard_item_view_${recentItem.id}").performClick()
+
+        composeTestRule.waitUntil(5000) {
+            runCatching {
+                composeTestRule.onNodeWithTag("clipboard_viewer_dialog").assertIsDisplayed()
+            }.isSuccess
+        }
+
+        // Initial selection matches stored DIRECTION_AUTO and renders AUTO (LTR due to leading Latin)
+        composeTestRule.onNodeWithTag("clipboard_viewer_direction_auto").assertIsSelected()
+        composeTestRule.onNodeWithTag("clipboard_viewer_direction_rtl").assertIsNotSelected()
+        composeTestRule.onNodeWithTag("clipboard_viewer_direction_ltr").assertIsNotSelected()
+        val initialLayout = readTextLayoutResult("clipboard_viewer_content")
+        assertEquals(TextDirection.Content, initialLayout.layoutInput.style.textDirection)
+        assertEquals(LayoutDirection.Ltr, initialLayout.layoutInput.layoutDirection)
+
+        // Click RTL -> updates viewer content render live WITHOUT closing/reopening and persists to DB
+        ShadowToast.reset()
+        composeTestRule.onNodeWithTag("clipboard_viewer_direction_rtl").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("clipboard_viewer_dialog").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_viewer_direction_rtl").assertIsSelected()
+        composeTestRule.onNodeWithTag("clipboard_viewer_direction_auto").assertIsNotSelected()
+        composeTestRule.onNodeWithTag("clipboard_viewer_direction_ltr").assertIsNotSelected()
+
+        val liveRtlLayout = readTextLayoutResult("clipboard_viewer_content")
+        assertEquals(TextDirection.Rtl, liveRtlLayout.layoutInput.style.textDirection)
+        assertEquals(LayoutDirection.Rtl, liveRtlLayout.layoutInput.layoutDirection)
+        assertEquals(ResolvedTextDirection.Rtl, liveRtlLayout.getParagraphDirection(0))
+        assertNull(ShadowToast.getTextOfLatestToast())
+
+        composeTestRule.waitUntil(5000) {
+            runBlocking {
+                db.clipboardDao().getItemById(recentItem.id)?.direction == ClipboardItem.DIRECTION_RTL
+            }
+        }
+
+        val dbAfterRtl = db.clipboardDao().getItemById(recentItem.id)!!
+        assertEquals(ClipboardItem.DIRECTION_RTL, dbAfterRtl.direction)
+        assertTrue(dbAfterRtl.isRecent)
+        assertEquals(originalHash, dbAfterRtl.contentHash)
+        assertEquals(originalUpdatedAt, dbAfterRtl.updatedAt)
+        assertEquals("آیتم اخیر زنده", dbAfterRtl.name)
+        assertEquals(recentContent, dbAfterRtl.decrypted().content)
+        assertFalse(dbAfterRtl.isSensitive)
     }
 }

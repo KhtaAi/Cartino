@@ -142,18 +142,20 @@ class ClipboardHookTest {
     }
 
     @Test
-    fun onCopied_withLengthOver4000_doesNotRecord_andLength4000_records() = runBlocking {
-        val tooLong = "x".repeat(4001)
-        ClipboardAutoClearManager.onCopied(application, tooLong)
+    fun onCopied_withLongContent_recordsWithoutLengthCap() = runBlocking {
+        val mediumLong = "x".repeat(5000)
+        ClipboardAutoClearManager.onCopied(application, mediumLong)
         ClipboardVaultManager.awaitPendingJobsForTesting()
-        assertEquals(0, CartinoDatabase.getDatabase(application).clipboardDao().countRecentItems())
 
-        val exactMax = "y".repeat(4000)
-        ClipboardAutoClearManager.onCopied(application, exactMax)
+        val veryLong = "y".repeat(50_000)
+        Thread.sleep(5)
+        ClipboardAutoClearManager.onCopied(application, veryLong)
         ClipboardVaultManager.awaitPendingJobsForTesting()
+
         val recents = ClipboardVaultManager.observeRecentItems(application).first()
-        assertEquals(1, recents.size)
-        assertEquals(exactMax, recents.first().content)
+        assertEquals(2, recents.size)
+        assertEquals(veryLong, recents[0].content)
+        assertEquals(mediumLong, recents[1].content)
     }
 
     @Test
@@ -193,8 +195,8 @@ class ClipboardHookTest {
             nowMillis = now - 2L * ClipboardVaultManager.HOUR_MILLIS
         )!!
 
+        ClipboardVaultManager.setReadSystemClipboardOnOpenEnabled(application, false)
         systemClipboard.setPrimaryClip(ClipData.newPlainText("ext", "external-secret"))
-        // read-on-open is disabled by default
         ClipboardVaultManager.onAppResumedUnlocked(application, nowMillis = now).join()
 
         val recents = ClipboardVaultManager.observeRecentItems(application).first()
@@ -231,10 +233,14 @@ class ClipboardHookTest {
         assertEquals(1, afterSecondOpen.size)
         assertEquals(firstUpdatedAt, afterSecondOpen.first().updatedAt)
 
-        // System clipboard > 4000 chars must NOT be recorded
-        systemClipboard.setPrimaryClip(ClipData.newPlainText("long", "z".repeat(4001)))
+        // Long system clipboard (> 4000 chars) must also be recorded without truncation
+        val longClip = "z".repeat(4001)
+        systemClipboard.setPrimaryClip(ClipData.newPlainText("long", longClip))
         ClipboardVaultManager.onAppResumedUnlocked(application, nowMillis = now + 10_000L).join()
-        assertEquals(1, dao.countRecentItems())
+        assertEquals(2, dao.countRecentItems())
+        val afterThirdOpen = ClipboardVaultManager.observeRecentItems(application).first()
+        assertEquals(2, afterThirdOpen.size)
+        assertEquals(longClip, afterThirdOpen.first().content)
     }
 
     @Test
@@ -350,5 +356,42 @@ class ClipboardHookTest {
         ClipboardVaultManager.awaitPendingJobsForTesting()
 
         assertEquals(0, CartinoDatabase.getDatabase(application).clipboardDao().countRecentItems())
+    }
+
+    @Test
+    fun onCopied_withVeryLongContent100k_recordsAndDedupesWithoutDuplicateRow() = runBlocking {
+        val veryLong = "L".repeat(100_000)
+
+        ClipboardAutoClearManager.onCopied(application, veryLong)
+        ClipboardVaultManager.awaitPendingJobsForTesting()
+
+        val firstList = ClipboardVaultManager.observeRecentItems(application).first()
+        assertEquals(1, firstList.size)
+        val firstItem = firstList.single()
+        assertEquals(veryLong, firstItem.content)
+
+        Thread.sleep(5)
+        ClipboardAutoClearManager.onCopied(application, veryLong)
+        ClipboardVaultManager.awaitPendingJobsForTesting()
+
+        val secondList = ClipboardVaultManager.observeRecentItems(application).first()
+        assertEquals(1, secondList.size)
+        val updatedItem = secondList.single()
+        assertEquals(firstItem.id, updatedItem.id)
+        assertEquals(veryLong, updatedItem.content)
+        assertTrue(updatedItem.updatedAt > firstItem.updatedAt)
+    }
+
+    @Test
+    fun onAppResumedUnlocked_whenDefaultEnabled_recordsLongSystemClip50k() = runBlocking {
+        assertTrue(ClipboardVaultManager.isReadSystemClipboardOnOpenEnabled(application))
+        val longSystemClip = "S".repeat(50_000)
+        systemClipboard.setPrimaryClip(ClipData.newPlainText("long-ext", longSystemClip))
+
+        ClipboardVaultManager.onAppResumedUnlocked(application, nowMillis = 123_456_789L).join()
+
+        val recents = ClipboardVaultManager.observeRecentItems(application).first()
+        assertEquals(1, recents.size)
+        assertEquals(longSystemClip, recents.single().content)
     }
 }

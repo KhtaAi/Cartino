@@ -45,8 +45,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.ClipboardItem
 import com.example.ui.theme.VazirmatnFontFamily
-import com.example.util.ClipboardVaultManager
-import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -70,13 +68,9 @@ fun AddEditClipboardItemSheet(
         "نام آیتم الزامی است"
     } else null
 
-    val contentError: String? = when {
-        content.length > ClipboardVaultManager.MAX_CONTENT_LENGTH ->
-            "حداکثر طول مجاز \u2068${String.format(Locale.US, "%d", ClipboardVaultManager.MAX_CONTENT_LENGTH)}\u2069 کاراکتر است"
-        attemptedSubmit && content.isBlank() ->
-            "محتوای آیتم نمی‌تواند خالی باشد"
-        else -> null
-    }
+    val contentError: String? = if (attemptedSubmit && content.isBlank()) {
+        "محتوای آیتم نمی‌تواند خالی باشد"
+    } else null
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -207,9 +201,7 @@ fun AddEditClipboardItemSheet(
                     Button(
                         onClick = {
                             attemptedSubmit = true
-                            val isValid = trimmedName.isNotEmpty() &&
-                                content.isNotBlank() &&
-                                content.length <= ClipboardVaultManager.MAX_CONTENT_LENGTH
+                            val isValid = trimmedName.isNotEmpty() && content.isNotBlank()
                             if (isValid) {
                                 onSave(trimmedName, content, direction)
                             }

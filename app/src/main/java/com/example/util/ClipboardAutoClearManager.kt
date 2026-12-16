@@ -15,7 +15,6 @@ object ClipboardAutoClearManager {
 
     fun onCopied(context: Context, copiedText: String) {
         if (copiedText.isNotBlank() &&
-            copiedText.length <= ClipboardVaultManager.MAX_CONTENT_LENGTH &&
             ClipboardVaultManager.isInAppCopyCaptureEnabled(context)
         ) {
             ClipboardVaultManager.recordCopyAsync(

@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -54,6 +55,7 @@ fun ClipboardItemRow(
     onEditClick: () -> Unit,
     onDeleteClick: () -> Unit,
     onSavePermanentClick: (() -> Unit)? = null,
+    onViewClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var isMenuExpanded by remember { mutableStateOf(false) }
@@ -131,9 +133,9 @@ fun ClipboardItemRow(
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .testTag("clipboard_item_title_${item.id}")
                         )
                         Surface(
                             shape = RoundedCornerShape(6.dp),
@@ -211,6 +213,21 @@ fun ClipboardItemRow(
                             modifier = Modifier.testTag("clipboard_item_save_permanent_${item.id}")
                         )
                     }
+                    DropdownMenuItem(
+                        text = { Text("نمایش") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Visibility,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        },
+                        onClick = {
+                            isMenuExpanded = false
+                            onViewClick()
+                        },
+                        modifier = Modifier.testTag("clipboard_item_view_${item.id}")
+                    )
                     DropdownMenuItem(
                         text = { Text("ویرایش") },
                         leadingIcon = {

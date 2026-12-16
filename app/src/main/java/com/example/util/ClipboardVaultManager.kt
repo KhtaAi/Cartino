@@ -38,10 +38,9 @@ object ClipboardVaultManager {
     const val PREF_RECENT_TTL_HOURS = "clipboard_recent_ttl_hours"
 
     const val DEFAULT_CAPTURE_IN_APP_COPIES = true
-    const val DEFAULT_READ_SYSTEM_CLIPBOARD_ON_OPEN = false
+    const val DEFAULT_READ_SYSTEM_CLIPBOARD_ON_OPEN = true
     const val DEFAULT_RECENT_MAX_COUNT = 25
     const val DEFAULT_RECENT_TTL_HOURS = 24
-    const val MAX_CONTENT_LENGTH = 4000
     const val HOUR_MILLIS = 3_600_000L
 
     private val clipboardMutex = Mutex()
@@ -130,7 +129,7 @@ object ClipboardVaultManager {
         onComplete: ((ClipboardItem?) -> Unit)? = null
     ): Job? {
         val appContext = context.applicationContext
-        if (content.isBlank() || content.length > MAX_CONTENT_LENGTH) {
+        if (content.isBlank()) {
             onComplete?.invoke(null)
             return null
         }
@@ -165,7 +164,7 @@ object ClipboardVaultManager {
         nowMillis: Long = System.currentTimeMillis(),
         onComplete: ((ClipboardItem?) -> Unit)? = null
     ): Job? {
-        if (content.isBlank() || content.length > MAX_CONTENT_LENGTH) {
+        if (content.isBlank()) {
             onComplete?.invoke(null)
             return null
         }
@@ -195,7 +194,7 @@ object ClipboardVaultManager {
         respectInAppCapturePref: Boolean = true,
         nowMillis: Long = System.currentTimeMillis()
     ): ClipboardItem? {
-        if (content.isBlank() || content.length > MAX_CONTENT_LENGTH) {
+        if (content.isBlank()) {
             return null
         }
         if (respectInAppCapturePref && !isInAppCopyCaptureEnabled(context)) {
@@ -223,7 +222,7 @@ object ClipboardVaultManager {
         ttlHours: Int = DEFAULT_RECENT_TTL_HOURS,
         nowMillis: Long = System.currentTimeMillis()
     ): ClipboardItem? = clipboardMutex.withLock {
-        if (content.isBlank() || content.length > MAX_CONTENT_LENGTH) return@withLock null
+        if (content.isBlank()) return@withLock null
 
         val hash = ClipboardItem.computeContentHash(content)
         val encryptedContent = SecurityManager.encryptField(content)
@@ -293,7 +292,7 @@ object ClipboardVaultManager {
 
         return launchTrackedIo {
             val databaseDao = dao(appContext)
-            if (clipText != null && clipText.isNotBlank() && clipText.length <= MAX_CONTENT_LENGTH) {
+            if (clipText != null && clipText.isNotBlank()) {
                 val latestRecent = databaseDao.getRecentItemsList().firstOrNull()
                 val clipHash = ClipboardItem.computeContentHash(clipText)
                 if (latestRecent?.contentHash != clipHash) {

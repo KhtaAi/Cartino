@@ -671,7 +671,7 @@ fun SecuritySettingsScreen(
                         fontSize = 13.sp
                     )
                     Text(
-                        text = "در صورت روشن بودن، متن کلیپ‌بورد سیستم پس از احراز هویت ثبت می‌شود",
+                        text = "به‌دلیل محدودیت اندروید، فقط آخرین متن کپی‌شده هنگام باز شدن اپ و پس از احراز هویت ثبت می‌شود؛ ثبت پیوسته در پس‌زمینه ممکن نیست.",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

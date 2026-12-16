@@ -19,6 +19,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
@@ -117,7 +118,10 @@ class ClipboardSettingsTest {
         // Section visible and expanded by default with agreed defaults
         composeTestRule.onNodeWithTag("clipboard_settings_section").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("clipboard_settings_record_switch").performScrollTo().assertIsOn()
-        composeTestRule.onNodeWithTag("clipboard_settings_read_on_open_switch").performScrollTo().assertIsOff()
+        composeTestRule.onNodeWithTag("clipboard_settings_read_on_open_switch").performScrollTo().assertIsOn()
+        composeTestRule.onNodeWithText(
+            "به‌دلیل محدودیت اندروید، فقط آخرین متن کپی‌شده هنگام باز شدن اپ و پس از احراز هویت ثبت می‌شود؛ ثبت پیوسته در پس‌زمینه ممکن نیست."
+        ).performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("clipboard_settings_cap_input").performScrollTo().assertTextContains("25")
         composeTestRule.onNodeWithTag("clipboard_settings_ttl_24h").performScrollTo().assertIsSelected()
         composeTestRule.onNodeWithTag("clipboard_settings_return_only_ccb").performScrollTo().assertIsSelected()
@@ -159,14 +163,14 @@ class ClipboardSettingsTest {
         composeTestRule.waitForIdle()
 
         assertFalse(ClipboardVaultManager.isInAppCopyCaptureEnabled(application))
-        assertTrue(ClipboardVaultManager.isReadSystemClipboardOnOpenEnabled(application))
+        assertFalse(ClipboardVaultManager.isReadSystemClipboardOnOpenEnabled(application))
         assertFalse(prefs().getBoolean(ClipboardVaultManager.PREF_CAPTURE_IN_APP_COPIES, true))
-        assertTrue(prefs().getBoolean(ClipboardVaultManager.PREF_READ_SYSTEM_CLIPBOARD_ON_OPEN, false))
+        assertFalse(prefs().getBoolean(ClipboardVaultManager.PREF_READ_SYSTEM_CLIPBOARD_ON_OPEN, true))
 
         // Fresh ViewModel must restore persisted values from the same Phase 1 keys
         val freshVm = CartinoViewModel(application)
         assertFalse(freshVm.clipboardCaptureInAppCopies.value)
-        assertTrue(freshVm.clipboardReadSystemOnOpen.value)
+        assertFalse(freshVm.clipboardReadSystemOnOpen.value)
     }
 
     @Test
@@ -376,5 +380,20 @@ class ClipboardSettingsTest {
         ClipboardVaultManager.awaitPendingJobsForTesting()
         assertEquals("NO_RETURN_TEXT", systemClipboard.primaryClip?.getItemAt(0)?.text?.toString())
         assertEquals(0, returnCallbackCount)
+    }
+
+    @Test
+    fun readSystemClipboardOnOpen_whenPrefsCleared_defaultsOnInManagerAndViewModel_andExplicitOffPersists() {
+        prefs().edit().clear().commit()
+
+        assertTrue(ClipboardVaultManager.isReadSystemClipboardOnOpenEnabled(application))
+        val freshVm = CartinoViewModel(application)
+        assertTrue(freshVm.clipboardReadSystemOnOpen.value)
+
+        freshVm.setClipboardReadSystemOnOpen(false)
+        assertFalse(ClipboardVaultManager.isReadSystemClipboardOnOpenEnabled(application))
+
+        val reloadedVm = CartinoViewModel(application)
+        assertFalse(reloadedVm.clipboardReadSystemOnOpen.value)
     }
 }

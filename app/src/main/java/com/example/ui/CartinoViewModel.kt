@@ -4273,6 +4273,21 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun updateClipboardItemDirection(itemId: String, direction: Int) {
+        val sanitizedDirection = when (direction) {
+            ClipboardItem.DIRECTION_RTL -> ClipboardItem.DIRECTION_RTL
+            ClipboardItem.DIRECTION_LTR -> ClipboardItem.DIRECTION_LTR
+            else -> ClipboardItem.DIRECTION_AUTO
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val existing = clipboardDao.getItemById(itemId) ?: return@runCatching
+                if (existing.direction == sanitizedDirection) return@runCatching
+                clipboardDao.updateItem(existing.copy(direction = sanitizedDirection))
+            }
+        }
+    }
+
     fun deleteClipboardItem(
         item: ClipboardItem,
         onSuccess: () -> Unit = {},
