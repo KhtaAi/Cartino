@@ -37,6 +37,23 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".CcbPickerActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/ccb_picker_label"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Cartino.CcbDialog">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
         <receiver
             android:name=".util.TaskDueAlarmReceiver"
             android:exported="false" />

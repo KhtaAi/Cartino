@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">Cartino</string>
     <string name="notif_action_done">انجام شد</string>
+    <string name="ccb_picker_label">CCB</string>
 </resources>
