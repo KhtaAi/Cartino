@@ -186,6 +186,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        aidl = true
     }
 
     testOptions { unitTests { isIncludeAndroidResources = true } }
@@ -234,6 +235,8 @@ dependencies {
     implementation(libs.bouncycastle.bcprov)
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("net.lingala.zip4j:zip4j:2.11.6")
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
     implementation(libs.firebase.appcheck.recaptcha)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.coroutines.core)

@@ -94,6 +94,7 @@ import com.example.util.ExpiryNotificationManager
 import com.example.util.ExpiryReminderManager
 import com.example.util.TaskNotificationManager
 import com.example.util.TaskReminderManager
+import com.example.util.ClipboardMonitorService
 import com.example.util.ClipboardVaultManager
 import com.example.ui.components.JalaliDatePickerDialog
 import androidx.work.PeriodicWorkRequestBuilder
@@ -381,12 +382,19 @@ fun MainScreen(
                 onBackClick = { isScanningCard = false }
             )
         } else {
+            LaunchedEffect(isUnlocked) {
+                if (isUnlocked) {
+                    ClipboardMonitorService.ensureRunningIfEnabled(context)
+                }
+            }
+
             val unlockedLifecycleOwner = LocalLifecycleOwner.current
             val currentIsUnlocked by rememberUpdatedState(isUnlocked)
             DisposableEffect(unlockedLifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_RESUME && currentIsUnlocked) {
                         ClipboardVaultManager.onAppResumedUnlocked(context)
+                        ClipboardMonitorService.ensureRunningIfEnabled(context)
                     }
                 }
                 unlockedLifecycleOwner.lifecycle.addObserver(observer)

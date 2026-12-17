@@ -2,8 +2,12 @@ package com.example.ui.screens
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.provider.Settings
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -80,6 +84,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -95,6 +100,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -112,14 +118,17 @@ import com.example.ui.components.ClipboardBackupSectionCard
 import com.example.ui.components.TaskTimePickerDialog
 import com.example.ui.components.rememberClipboardBackupController
 import com.example.ui.theme.VazirmatnFontFamily
+import com.example.util.ClipboardMonitorService
 import com.example.util.ClipboardVaultManager
 import com.example.util.ReminderReliabilityHelper
 import com.example.util.SecurityManager
+import com.example.util.ShizukuHelper
 import com.example.util.TaskNotificationManager
 import com.example.util.TaskReminderManager
 import com.example.util.TaskSnoozeManager
 import com.example.util.TextPreprocessor
 import com.example.util.findActivity
+import rikka.shizuku.Shizuku
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -137,6 +146,14 @@ private sealed interface UpdateCheckState {
     data class Available(val latestTag: String, val releaseUrl: String) : UpdateCheckState
     data class UpToDate(val installedVersion: String) : UpdateCheckState
     data class Error(val message: String) : UpdateCheckState
+}
+
+private enum class ClipboardMonitorUiStatus(val label: String) {
+    DISABLED("غیرفعال"),
+    ACTIVE_RUNNING("فعال — در حال اجرا"),
+    ACTIVE_STOPPED("فعال — سرویس متوقف شده"),
+    SHIZUKU_UNAVAILABLE("Shizuku در دسترس نیست"),
+    PERMISSION_DENIED("مجوز Shizuku داده نشده")
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -235,9 +252,173 @@ fun SecuritySettingsScreen(
         mutableStateOf(ReminderReliabilityHelper.areNotificationsEnabled(context))
     }
 
+    var isClipboardMonitorEnabled by remember(context) {
+        mutableStateOf(ClipboardMonitorService.isMonitorEnabled(context))
+    }
+    var isShizukuAvailable by remember(context) {
+        mutableStateOf(ShizukuHelper.isShizukuAvailable(context))
+    }
+    var hasShizukuPermission by remember(context) {
+        mutableStateOf(ShizukuHelper.hasShizukuPermission(context))
+    }
+    var isMonitorServiceRunning by remember {
+        mutableStateOf(ClipboardMonitorService.isRunning)
+    }
+    var pendingMonitorServiceStart by remember { mutableStateOf(false) }
+    var pendingEnableAfterShizukuPermission by remember { mutableStateOf(false) }
+    var monitorBlockedStatus by remember { mutableStateOf<ClipboardMonitorUiStatus?>(null) }
+
+    val startContinuousMonitorService: () -> Unit = remember(context) {
+        {
+            monitorBlockedStatus = null
+            pendingEnableAfterShizukuPermission = false
+            ClipboardMonitorService.setMonitorEnabled(context, true)
+            isClipboardMonitorEnabled = true
+            pendingMonitorServiceStart = true
+            val startIntent = Intent(context, ClipboardMonitorService::class.java).apply {
+                action = ClipboardMonitorService.ACTION_START_MONITOR
+            }
+            ContextCompat.startForegroundService(context, startIntent)
+        }
+    }
+
+    val enableContinuousClipboardMonitor: () -> Unit = remember(context) {
+        {
+            val availableNow = ShizukuHelper.isShizukuAvailable(context)
+            val permittedNow = availableNow && ShizukuHelper.hasShizukuPermission(context)
+            isShizukuAvailable = availableNow
+            hasShizukuPermission = permittedNow
+            isMonitorServiceRunning = ClipboardMonitorService.isRunning
+
+            when {
+                !availableNow -> {
+                    ClipboardMonitorService.setMonitorEnabled(context, false)
+                    isClipboardMonitorEnabled = false
+                    pendingMonitorServiceStart = false
+                    pendingEnableAfterShizukuPermission = false
+                    monitorBlockedStatus = ClipboardMonitorUiStatus.SHIZUKU_UNAVAILABLE
+                    Toast.makeText(
+                        context,
+                        "برنامه Shizuku نصب یا فعال نیست؛ ابتدا Shizuku را راه‌اندازی کنید.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                !permittedNow -> {
+                    ClipboardMonitorService.setMonitorEnabled(context, false)
+                    isClipboardMonitorEnabled = false
+                    pendingMonitorServiceStart = false
+                    monitorBlockedStatus = ClipboardMonitorUiStatus.PERMISSION_DENIED
+                    val activity = context.findHostActivity()
+                    if (activity != null) {
+                        pendingEnableAfterShizukuPermission = true
+                        ShizukuHelper.requestShizukuPermission(
+                            activity,
+                            ShizukuHelper.DEFAULT_PERMISSION_REQUEST_CODE
+                        )
+                    }
+                    Toast.makeText(
+                        context,
+                        "مجوز Shizuku داده نشده است؛ لطفاً دسترسی را تایید کنید.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                else -> startContinuousMonitorService()
+            }
+        }
+    }
+
+    val disableContinuousClipboardMonitor: () -> Unit = remember(context) {
+        {
+            monitorBlockedStatus = null
+            pendingEnableAfterShizukuPermission = false
+            pendingMonitorServiceStart = false
+            ClipboardMonitorService.setMonitorEnabled(context, false)
+            isClipboardMonitorEnabled = false
+            if (ClipboardMonitorService.isRunning) {
+                val stopIntent = Intent(context, ClipboardMonitorService::class.java).apply {
+                    action = ClipboardMonitorService.ACTION_STOP_MONITOR
+                }
+                runCatching { context.startService(stopIntent) }
+            } else {
+                runCatching {
+                    context.stopService(Intent(context, ClipboardMonitorService::class.java))
+                }
+            }
+            isMonitorServiceRunning = ClipboardMonitorService.isRunning
+        }
+    }
+
+    DisposableEffect(context, prefs) {
+        val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == ClipboardMonitorService.PREF_CLIPBOARD_MONITOR_ENABLED) {
+                val enabledNow = ClipboardMonitorService.isMonitorEnabled(context)
+                isClipboardMonitorEnabled = enabledNow
+                isMonitorServiceRunning = ClipboardMonitorService.isRunning
+                if (!enabledNow) {
+                    pendingMonitorServiceStart = false
+                } else {
+                    monitorBlockedStatus = null
+                }
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(prefListener)
+
+        val permissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+            if (requestCode != ShizukuHelper.DEFAULT_PERMISSION_REQUEST_CODE) return@OnRequestPermissionResultListener
+            val availableNow = ShizukuHelper.isShizukuAvailable(context)
+            val grantedNow = grantResult == PackageManager.PERMISSION_GRANTED ||
+                (availableNow && ShizukuHelper.hasShizukuPermission(context))
+            isShizukuAvailable = availableNow
+            hasShizukuPermission = grantedNow
+            isMonitorServiceRunning = ClipboardMonitorService.isRunning
+
+            if (availableNow && grantedNow) {
+                monitorBlockedStatus = null
+                if (pendingEnableAfterShizukuPermission) {
+                    startContinuousMonitorService()
+                }
+            } else {
+                pendingEnableAfterShizukuPermission = false
+                monitorBlockedStatus = if (!availableNow) {
+                    ClipboardMonitorUiStatus.SHIZUKU_UNAVAILABLE
+                } else {
+                    ClipboardMonitorUiStatus.PERMISSION_DENIED
+                }
+            }
+        }
+        ShizukuHelper.addRequestPermissionResultListener(permissionListener)
+
+        onDispose {
+            prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
+            ShizukuHelper.removeRequestPermissionResultListener(permissionListener)
+        }
+    }
+
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         isIgnoringBattery = ReminderReliabilityHelper.isIgnoringBatteryOptimizations(context)
         areNotificationsEnabled = ReminderReliabilityHelper.areNotificationsEnabled(context)
+        val enabledNow = ClipboardMonitorService.isMonitorEnabled(context)
+        val availableNow = ShizukuHelper.isShizukuAvailable(context)
+        val permissionNow = availableNow && ShizukuHelper.hasShizukuPermission(context)
+        val runningNow = ClipboardMonitorService.isRunning
+        isClipboardMonitorEnabled = enabledNow
+        isShizukuAvailable = availableNow
+        hasShizukuPermission = permissionNow
+        isMonitorServiceRunning = runningNow
+        pendingMonitorServiceStart = false
+        monitorBlockedStatus = if (!enabledNow) {
+            when (monitorBlockedStatus) {
+                ClipboardMonitorUiStatus.SHIZUKU_UNAVAILABLE,
+                ClipboardMonitorUiStatus.PERMISSION_DENIED -> when {
+                    !availableNow -> ClipboardMonitorUiStatus.SHIZUKU_UNAVAILABLE
+                    !permissionNow -> ClipboardMonitorUiStatus.PERMISSION_DENIED
+                    else -> null
+                }
+                else -> null
+            }
+        } else {
+            null
+        }
     }
 
     Column(
@@ -682,6 +863,189 @@ fun SecuritySettingsScreen(
                     onCheckedChange = { viewModel.setClipboardReadSystemOnOpen(it) },
                     modifier = Modifier.testTag("clipboard_settings_read_on_open_switch")
                 )
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.fillMaxWidth(),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
+
+            // 2.5 Continuous background clipboard monitor (Shizuku)
+            val monitorUiStatus = resolveClipboardMonitorUiStatus(
+                monitorEnabled = isClipboardMonitorEnabled,
+                isShizukuAvailable = isShizukuAvailable,
+                hasShizukuPermission = hasShizukuPermission,
+                isServiceRunning = isMonitorServiceRunning,
+                pendingServiceStart = pendingMonitorServiceStart,
+                lastBlockedReason = monitorBlockedStatus
+            )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("clipboard_monitor_section"),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "رصد پیوسته کلیپ‌بورد (\u2068Shizuku\u2069)",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            text = "ثبت خودکار کپی‌های همه برنامه‌ها در پس‌زمینه با کمک \u2068Shizuku\u2069",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = isClipboardMonitorEnabled,
+                        onCheckedChange = { enabled ->
+                            if (enabled) {
+                                enableContinuousClipboardMonitor()
+                            } else {
+                                disableContinuousClipboardMonitor()
+                            }
+                        },
+                        modifier = Modifier.testTag("clipboard_monitor_switch")
+                    )
+                }
+
+                val (statusBg, statusFg, statusIcon) = when (monitorUiStatus) {
+                    ClipboardMonitorUiStatus.ACTIVE_RUNNING -> Triple(
+                        MaterialTheme.colorScheme.primaryContainer,
+                        MaterialTheme.colorScheme.onPrimaryContainer,
+                        Icons.Default.CheckCircle
+                    )
+                    ClipboardMonitorUiStatus.ACTIVE_STOPPED,
+                    ClipboardMonitorUiStatus.PERMISSION_DENIED -> Triple(
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                        MaterialTheme.colorScheme.onErrorContainer,
+                        Icons.Default.Warning
+                    )
+                    ClipboardMonitorUiStatus.SHIZUKU_UNAVAILABLE -> Triple(
+                        MaterialTheme.colorScheme.errorContainer,
+                        MaterialTheme.colorScheme.onErrorContainer,
+                        Icons.Default.Warning
+                    )
+                    ClipboardMonitorUiStatus.DISABLED -> Triple(
+                        MaterialTheme.colorScheme.surface,
+                        MaterialTheme.colorScheme.onSurfaceVariant,
+                        Icons.Default.Info
+                    )
+                }
+
+                Surface(
+                    color = statusBg,
+                    shape = RoundedCornerShape(10.dp),
+                    border = if (monitorUiStatus == ClipboardMonitorUiStatus.DISABLED) {
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                    } else {
+                        null
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics(mergeDescendants = true) {}
+                        .testTag("clipboard_monitor_status")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = statusIcon,
+                            contentDescription = null,
+                            tint = statusFg,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = monitorUiStatus.label,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = statusFg
+                        )
+                    }
+                }
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.75f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics(mergeDescendants = true) {}
+                        .testTag("clipboard_monitor_guide")
+                ) {
+                    Text(
+                        text = "• نیازمند نصب و فعال بودن برنامه \u2068Shizuku\u2069 و اعطای مجوز دسترسی به کارتینو است.\n" +
+                            "• کپی‌های متنی همه برنامه‌ها را به‌صورت خودکار در پس‌زمینه در کپی‌های اخیر ثبت می‌کند.\n" +
+                            "• هنگام فعالیت، یک اعلان پایدار و بی‌صدا همراه با دکمه «توقف» نمایش داده می‌شود.\n" +
+                            "• مستقل از کلید «ثبت کپی‌های داخل اپ» کار می‌کند و به سقف و \u2068TTL\u2069 کپی‌های اخیر احترام می‌گذارد.\n" +
+                            "• در هر زمان می‌توانید رصد را از همین کلید یا از دکمه توقف داخل اعلان متوقف کنید.",
+                        fontSize = 11.sp,
+                        lineHeight = 18.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { openShizukuOrAppDetails(context) },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("clipboard_monitor_open_shizuku")
+                    ) {
+                        Text("باز کردن \u2068Shizuku\u2069", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val availableNow = ShizukuHelper.isShizukuAvailable(context)
+                            val permittedNow = availableNow && ShizukuHelper.hasShizukuPermission(context)
+                            isShizukuAvailable = availableNow
+                            hasShizukuPermission = permittedNow
+                            if (availableNow && !permittedNow) {
+                                val activity = context.findHostActivity()
+                                if (activity != null) {
+                                    ShizukuHelper.requestShizukuPermission(
+                                        activity,
+                                        ShizukuHelper.DEFAULT_PERMISSION_REQUEST_CODE
+                                    )
+                                }
+                            }
+                        },
+                        enabled = isShizukuAvailable && !hasShizukuPermission,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("clipboard_monitor_request_permission")
+                    ) {
+                        Text("درخواست مجوز \u2068Shizuku\u2069", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = { showBatteryHelpDialog = true },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("clipboard_monitor_battery_help")
+                    ) {
+                        Text("راهنمای باتری", fontSize = 12.sp)
+                    }
+                }
             }
 
             HorizontalDivider(
@@ -1940,6 +2304,64 @@ private fun openSystemSettingsIntent(context: Context, intent: Intent) {
             Toast.makeText(context, "باز کردن تنظیمات سیستم امکان‌پذیر نشد", Toast.LENGTH_SHORT).show()
         }
     }
+}
+
+private fun resolveClipboardMonitorUiStatus(
+    monitorEnabled: Boolean,
+    isShizukuAvailable: Boolean,
+    hasShizukuPermission: Boolean,
+    isServiceRunning: Boolean,
+    pendingServiceStart: Boolean,
+    lastBlockedReason: ClipboardMonitorUiStatus?
+): ClipboardMonitorUiStatus {
+    if (!monitorEnabled) {
+        return lastBlockedReason ?: ClipboardMonitorUiStatus.DISABLED
+    }
+    if (!isShizukuAvailable) {
+        return ClipboardMonitorUiStatus.SHIZUKU_UNAVAILABLE
+    }
+    if (!hasShizukuPermission) {
+        return ClipboardMonitorUiStatus.PERMISSION_DENIED
+    }
+    return if (isServiceRunning || pendingServiceStart) {
+        ClipboardMonitorUiStatus.ACTIVE_RUNNING
+    } else {
+        ClipboardMonitorUiStatus.ACTIVE_STOPPED
+    }
+}
+
+private fun openShizukuOrAppDetails(context: Context) {
+    val launchIntent = runCatching {
+        context.packageManager.getLaunchIntentForPackage(ShizukuHelper.SHIZUKU_PACKAGE_NAME)
+    }.getOrNull()
+    val targetIntent = launchIntent ?: Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", context.packageName, null)
+    )
+    if (context !is android.app.Activity) {
+        targetIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching {
+        context.startActivity(targetIntent)
+    }.onFailure {
+        val fallback = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null)
+        ).apply {
+            if (context !is android.app.Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        runCatching { context.startActivity(fallback) }.onFailure {
+            Toast.makeText(context, "باز کردن Shizuku یا تنظیمات برنامه امکان‌پذیر نشد", Toast.LENGTH_SHORT).show()
+        }
+    }
+}
+
+private tailrec fun Context.findHostActivity(): android.app.Activity? = when (this) {
+    is android.app.Activity -> this
+    is android.content.ContextWrapper -> baseContext.findHostActivity()
+    else -> null
 }
 
 @Composable
