@@ -235,6 +235,11 @@ class CcbPickerActivity : FragmentActivity() {
                                                 copyToClipboardFallbackAndFinish(plainText)
                                             }
                                         },
+                                        onImageItemUnsupported = {
+                                            if (sessionTrigger.intValue == capturedSessionKey) {
+                                                cancelAndFinish()
+                                            }
+                                        },
                                         onCancel = { cancelAndFinish() }
                                     )
                                 }

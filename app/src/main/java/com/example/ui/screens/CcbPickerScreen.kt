@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
@@ -83,7 +84,8 @@ fun CcbPickerScreen(
     decryptItem: suspend (String) -> ClipboardItem? = { itemId ->
         viewModel.getDecryptedClipboardItemById(itemId)
     },
-    onCopyFallbackAndFinish: (String) -> Unit = { _ -> onCancel() }
+    onCopyFallbackAndFinish: (String) -> Unit = { _ -> onCancel() },
+    onImageItemUnsupported: () -> Unit = onCancel
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -155,7 +157,14 @@ fun CcbPickerScreen(
     }
 
     val handleItemClick: (ClipboardItem) -> Unit = { item ->
-        if (!isDecrypting) {
+        if (item.isImage) {
+            Toast.makeText(
+                context,
+                "این آیتم تصویری است؛ از منوی «نمایش» در خود Cartino برای مشاهده استفاده کنید",
+                Toast.LENGTH_SHORT
+            ).show()
+            onImageItemUnsupported()
+        } else if (!isDecrypting) {
             isDecrypting = true
             val clickSessionKey = sessionKey
             scope.launch {
@@ -168,7 +177,14 @@ fun CcbPickerScreen(
                         return@withContext
                     }
                     isDecrypting = false
-                    if (plainContent.isEmpty() || plainContent.startsWith("ENC:")) {
+                    if (decryptedItem?.isImage == true) {
+                        Toast.makeText(
+                            context,
+                            "این آیتم تصویری است؛ از منوی «نمایش» در خود Cartino برای مشاهده استفاده کنید",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        onImageItemUnsupported()
+                    } else if (plainContent.isEmpty() || plainContent.startsWith("ENC:")) {
                         Toast.makeText(
                             context,
                             "خطا در رمزگشایی محتوای آیتم",
@@ -678,20 +694,23 @@ private fun CcbPickerItemRow(
     enabled: Boolean,
     onClick: () -> Unit
 ) {
-    val displayTitle = remember(item.name, item.content, item.isSensitive) {
+    val displayTitle = remember(item.name, item.content, item.isSensitive, item.isImage) {
         when {
             item.name.isNotBlank() -> item.name
+            item.isImage && item.isSensitive -> "تصویر محرمانه"
+            item.isImage -> "تصویر"
             item.isSensitive -> "آیتم محرمانه"
             else -> item.content.trim().lineSequence().firstOrNull()?.takeIf { it.isNotBlank() }
                 ?: "آیتم کلیپ‌بورد"
         }
     }
 
-    val previewText = remember(item.content, item.isSensitive) {
-        if (item.isSensitive) {
-            "••••••••"
-        } else {
-            item.content.trim()
+    val previewText = remember(item.content, item.isSensitive, item.isImage) {
+        when {
+            item.isImage && item.isSensitive -> "تصویر محرمانه (نمایش در Cartino)"
+            item.isImage -> "تصویر (نمایش در Cartino)"
+            item.isSensitive -> "••••••••"
+            else -> item.content.trim()
         }
     }
 
@@ -727,8 +746,8 @@ private fun CcbPickerItemRow(
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        imageVector = Icons.Default.ContentCopy,
-                        contentDescription = "انتخاب آیتم",
+                        imageVector = if (item.isImage) Icons.Default.Image else Icons.Default.ContentCopy,
+                        contentDescription = if (item.isImage) "آیتم تصویر" else "انتخاب آیتم",
                         tint = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier.size(18.dp)
                     )
@@ -764,20 +783,22 @@ private fun CcbPickerItemRow(
                     }
                 }
 
-                if (previewText.isNotBlank() && (item.name.isNotBlank() || item.isSensitive)) {
+                if (item.isImage || (previewText.isNotBlank() && (item.name.isNotBlank() || item.isSensitive))) {
                     Spacer(modifier = Modifier.height(3.dp))
-                    val contentDirection = when (item.direction) {
-                        ClipboardItem.DIRECTION_RTL -> LayoutDirection.Rtl
-                        ClipboardItem.DIRECTION_LTR -> LayoutDirection.Ltr
+                    val contentDirection = when {
+                        item.isImage -> LayoutDirection.Rtl
+                        item.direction == ClipboardItem.DIRECTION_RTL -> LayoutDirection.Rtl
+                        item.direction == ClipboardItem.DIRECTION_LTR -> LayoutDirection.Ltr
                         else -> LocalLayoutDirection.current
                     }
                     CompositionLocalProvider(LocalLayoutDirection provides contentDirection) {
                         Text(
                             text = previewText,
                             style = MaterialTheme.typography.bodySmall.copy(
-                                textDirection = when (item.direction) {
-                                    ClipboardItem.DIRECTION_RTL -> TextDirection.Rtl
-                                    ClipboardItem.DIRECTION_LTR -> TextDirection.Ltr
+                                textDirection = when {
+                                    item.isImage -> TextDirection.Rtl
+                                    item.direction == ClipboardItem.DIRECTION_RTL -> TextDirection.Rtl
+                                    item.direction == ClipboardItem.DIRECTION_LTR -> TextDirection.Ltr
                                     else -> TextDirection.Content
                                 }
                             ),

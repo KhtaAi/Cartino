@@ -91,6 +91,26 @@ interface ClipboardDao {
     @Query("SELECT * FROM clipboard_items WHERE id = :id")
     suspend fun getItemById(id: String): ClipboardItem?
 
+    @Query("SELECT storageName FROM clipboard_items WHERE storageName IS NOT NULL AND TRIM(storageName) != ''")
+    suspend fun getAllStorageNames(): List<String>
+
+    @Query(
+        "SELECT storageName FROM clipboard_items " +
+            "WHERE isRecent = 1 AND updatedAt < :cutoffMillis " +
+            "AND storageName IS NOT NULL AND TRIM(storageName) != ''"
+    )
+    suspend fun getExpiredRecentStorageNames(cutoffMillis: Long): List<String>
+
+    @Query(
+        "SELECT storageName FROM clipboard_items " +
+            "WHERE isRecent = 1 " +
+            "AND storageName IS NOT NULL AND TRIM(storageName) != '' " +
+            "AND id NOT IN (" +
+            "SELECT id FROM clipboard_items WHERE isRecent = 1 ORDER BY updatedAt DESC, createdAt DESC, id DESC LIMIT :maxCount" +
+            ")"
+    )
+    suspend fun getOutOfLimitRecentStorageNames(maxCount: Int): List<String>
+
     @Query("SELECT * FROM clipboard_items WHERE isRecent = 1 AND contentHash = :contentHash ORDER BY updatedAt DESC, createdAt DESC, id DESC LIMIT 1")
     suspend fun findRecentByHash(contentHash: String): ClipboardItem?
 

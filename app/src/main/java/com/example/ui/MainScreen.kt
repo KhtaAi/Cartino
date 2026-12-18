@@ -394,6 +394,7 @@ fun MainScreen(
                 val observer = LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_RESUME && currentIsUnlocked) {
                         ClipboardVaultManager.onAppResumedUnlocked(context)
+                        ClipboardVaultManager.onAppResumedUnlockedForImage(context)
                         ClipboardMonitorService.ensureRunningIfEnabled(context)
                     }
                 }

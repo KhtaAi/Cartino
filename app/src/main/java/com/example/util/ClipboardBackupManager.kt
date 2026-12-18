@@ -465,6 +465,7 @@ object ClipboardBackupManager {
         val permanentItems = dao.getAllPermanentItemsList()
         val recentItems = if (includeRecent) dao.getRecentItemsList() else emptyList()
         val selectedItems = (permanentItems + recentItems)
+            .filter { !it.isImage && it.storageName.isNullOrBlank() }
             .sortedWith(compareBy<ClipboardItem> { it.createdAt }.thenBy { it.id })
 
         if (selectedItems.size > MAX_ITEMS) {

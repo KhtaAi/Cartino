@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
@@ -27,6 +28,7 @@ import com.example.shizuku.ClipboardMonitorUserService
 import com.example.shizuku.IClipboardMonitor
 import com.example.shizuku.IClipboardMonitorCallback
 import rikka.shizuku.Shizuku
+import java.io.FileInputStream
 
 /**
  * Persistent foreground service for continuous system clipboard monitoring via a privileged
@@ -147,6 +149,14 @@ class ClipboardMonitorService : Service() {
     internal var clipChangedEventCount: Int = 0
         private set
 
+    @VisibleForTesting
+    internal var imageReceivedEventCount: Int = 0
+        private set
+
+    @VisibleForTesting
+    internal var imageRejectedEventCount: Int = 0
+        private set
+
     private val monitorCallback = object : IClipboardMonitorCallback.Stub() {
         override fun onClipboardTextChanged(text: String?) {
             if (isStopping || !isMonitorEnabled(this@ClipboardMonitorService)) {
@@ -166,6 +176,93 @@ class ClipboardMonitorService : Service() {
                 isSensitive = false,
                 respectInAppCapturePref = false
             )
+        }
+
+        override fun onClipboardImageReceived(
+            pfd: ParcelFileDescriptor?,
+            mimeType: String?,
+            sizeBytes: Long,
+            sha256: String?,
+            sourcePackage: String?
+        ) {
+            if (pfd == null) {
+                imageRejectedEventCount++
+                SyncLogger.log(SYNC_LOG_TAG, "رد تصویر کلیپ‌بورد: دلیل=نبود_توصیفگر_فایل")
+                return
+            }
+            if (isStopping || !isMonitorEnabled(this@ClipboardMonitorService)) {
+                runCatching { pfd.close() }
+                mainHandler.post { stopForegroundAndSelf() }
+                return
+            }
+            val cleanMime = mimeType?.trim().orEmpty()
+            if (!ClipboardMonitorPolicy.isSupportedImageMime(cleanMime)) {
+                runCatching { pfd.close() }
+                imageRejectedEventCount++
+                SyncLogger.log(SYNC_LOG_TAG, "رد تصویر کلیپ‌بورد: دلیل=نوع_نامعتبر")
+                return
+            }
+
+            ClipboardVaultManager.launchTrackedMonitorIo {
+                var stream: FileInputStream? = null
+                try {
+                    if (isStopping || !isMonitorEnabled(this@ClipboardMonitorService)) {
+                        imageRejectedEventCount++
+                        SyncLogger.log(SYNC_LOG_TAG, "رد تصویر کلیپ‌بورد: دلیل=غیرفعال_بودن_رصد")
+                        return@launchTrackedMonitorIo
+                    }
+                    stream = FileInputStream(pfd.fileDescriptor)
+                    val imported = ClipboardMediaStorage.importFromStream(
+                        context = this@ClipboardMonitorService,
+                        inputStream = stream,
+                        mimeType = cleanMime,
+                        sizeBytes = sizeBytes,
+                        maxImageBytes = ClipboardMediaStorage.MAX_IMAGE_BYTES
+                    )
+                    if (imported.sizeBytes <= 0L) {
+                        runCatching { ClipboardMediaStorage.delete(this@ClipboardMonitorService, imported.storageName) }
+                        imageRejectedEventCount++
+                        SyncLogger.log(SYNC_LOG_TAG, "رد تصویر کلیپ‌بورد: دلیل=فایل_خالی")
+                        return@launchTrackedMonitorIo
+                    }
+                    val resolvedMime = ClipboardVaultManager.resolveImageMimeType(cleanMime)
+                    var recorded: ClipboardItem? = null
+                    ClipboardVaultManager.recordImageCopyAsync(
+                        context = this@ClipboardMonitorService,
+                        storageName = imported.storageName,
+                        mimeType = resolvedMime,
+                        sizeBytes = imported.sizeBytes,
+                        sha256 = imported.sha256,
+                        name = "",
+                        isSensitive = false,
+                        respectInAppCapturePref = false
+                    ) { result ->
+                        recorded = result
+                    }?.join()
+
+                    if (recorded != null) {
+                        imageReceivedEventCount++
+                        val shortSha = imported.sha256.take(8)
+                        SyncLogger.log(
+                            SYNC_LOG_TAG,
+                            "ثبت تصویر کلیپ‌بورد: sha256=$shortSha…، sizeBytes=${imported.sizeBytes}، mimeType=$resolvedMime"
+                        )
+                        Log.d(TAG, "Clipboard image recorded (count=$imageReceivedEventCount, bytes=${imported.sizeBytes})")
+                    } else {
+                        runCatching { ClipboardMediaStorage.delete(this@ClipboardMonitorService, imported.storageName) }
+                        imageRejectedEventCount++
+                        SyncLogger.log(SYNC_LOG_TAG, "رد تصویر کلیپ‌بورد: دلیل=ثبت_ناموفق")
+                    }
+                } catch (t: Throwable) {
+                    imageRejectedEventCount++
+                    val reason = t.localizedMessage?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                    SyncLogger.log(SYNC_LOG_TAG, "رد تصویر کلیپ‌بورد: دلیل=$reason")
+                    Log.w(TAG, "Clipboard image rejected: ${t.javaClass.simpleName}")
+                } finally {
+                    runCatching { stream?.close() }
+                    runCatching { pfd.close() }
+                }
+            }
         }
     }
 

@@ -467,6 +467,33 @@ fun ClipboardBackupSectionCard(
                 }
             }
 
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("clipboard_backup_image_note")
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Info,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "توجه: فایل‌های تصویری در بک‌آپ \u2068.cclip\u2069 ذخیره نمی‌شوند؛ برای پشتیبان‌گیری از تصاویر از بک‌آپ کامل داده‌ها (\u2068.enc\u2069) یا صندوق (\u2068.cvault\u2069) استفاده کنید.",
+                        fontSize = 11.sp,
+                        lineHeight = 17.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { controller.launchLocalBackup() },

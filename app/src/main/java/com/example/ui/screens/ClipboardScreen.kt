@@ -95,6 +95,7 @@ import com.example.ui.ClipboardReturnMode
 import com.example.ui.components.AddClipboardListDialog
 import com.example.ui.components.AddEditClipboardItemSheet
 import com.example.ui.components.ClipboardGroupItem
+import com.example.ui.components.ClipboardImageViewerDialog
 import com.example.ui.components.ClipboardItemRow
 import com.example.ui.theme.VazirmatnFontFamily
 import com.example.util.ClipboardAutoClearManager
@@ -150,6 +151,7 @@ internal fun ClipboardScreenContent(
     val permanentItems by viewModel.allClipboardPermanentItems.collectAsState()
     val recentItems by viewModel.recentClipboardItems.collectAsState()
     val currentGroupId by viewModel.currentClipboardGroupId.collectAsState()
+    val isFlagSecureEnabled by viewModel.isFlagSecureEnabled.collectAsState()
 
     val isRecentView = currentGroupId == CartinoViewModel.CLIPBOARD_VIRTUAL_RECENT_ID
     val currentGroup = remember(groups, currentGroupId, isRecentView) {
@@ -230,6 +232,7 @@ internal fun ClipboardScreenContent(
     val copyItemToClipboard: (ClipboardItem) -> Unit = { item ->
         scope.launch {
             val decryptedItem = viewModel.getDecryptedClipboardItemById(item.id) ?: item.decrypted()
+            if (decryptedItem.isImage) return@launch
             val plainContent = decryptedItem.content
             if (plainContent.isNotEmpty()) {
                 withContext(Dispatchers.Main) {
@@ -327,7 +330,9 @@ internal fun ClipboardScreenContent(
                         items(items = recentItems, key = { it.id }) { item ->
                             ClipboardItemRow(
                                 item = item,
-                                onClick = { copyItemToClipboard(item) },
+                                onClick = {
+                                    if (item.isImage) openItemForView(item) else copyItemToClipboard(item)
+                                },
                                 onEditClick = { openItemForEdit(item) },
                                 onDeleteClick = {
                                     viewModel.deleteClipboardItem(
@@ -375,7 +380,9 @@ internal fun ClipboardScreenContent(
                     items(items = currentPermanentItems, key = { "item_${it.id}" }) { item ->
                         ClipboardItemRow(
                             item = item,
-                            onClick = { copyItemToClipboard(item) },
+                            onClick = {
+                                if (item.isImage) openItemForView(item) else copyItemToClipboard(item)
+                            },
                             onEditClick = { openItemForEdit(item) },
                             onDeleteClick = {
                                 viewModel.deleteClipboardItem(
@@ -518,19 +525,27 @@ internal fun ClipboardScreenContent(
         )
     }
 
-    // Fullscreen Item Content Viewer
+    // Fullscreen Item Content Viewer (Text vs Image)
     itemToView?.let { target ->
-        ClipboardItemViewerDialog(
-            item = target,
-            onDirectionChange = { newDirection ->
-                if (newDirection != target.direction) {
-                    itemToView = target.copy(direction = newDirection)
-                    viewModel.updateClipboardItemDirection(target.id, newDirection)
-                }
-            },
-            onCopyClick = { copyItemToClipboard(target) },
-            onDismiss = { itemToView = null }
-        )
+        if (target.isImage) {
+            ClipboardImageViewerDialog(
+                item = target,
+                isGlobalFlagSecureEnabled = isFlagSecureEnabled,
+                onDismiss = { itemToView = null }
+            )
+        } else {
+            ClipboardItemViewerDialog(
+                item = target,
+                onDirectionChange = { newDirection ->
+                    if (newDirection != target.direction) {
+                        itemToView = target.copy(direction = newDirection)
+                        viewModel.updateClipboardItemDirection(target.id, newDirection)
+                    }
+                },
+                onCopyClick = { copyItemToClipboard(target) },
+                onDismiss = { itemToView = null }
+            )
+        }
     }
 
     // Rename List Dialog
@@ -576,6 +591,27 @@ internal fun ClipboardScreenContent(
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                     }
                 )
+            },
+            onSaveImage = { name, imageUri, direction, isSensitive, onComplete, onError ->
+                if (imageUri == null) {
+                    onError("لطفاً یک تصویر انتخاب کنید")
+                } else {
+                    viewModel.saveClipboardImageFromUri(
+                        uri = imageUri,
+                        groupId = currentGroupId,
+                        name = name,
+                        isSensitive = isSensitive,
+                        direction = direction,
+                        onSuccess = {
+                            onComplete()
+                            showAddItemSheet = false
+                            Toast.makeText(context, "تصویر کلیپ‌بورد ذخیره شد", Toast.LENGTH_SHORT).show()
+                        },
+                        onError = { msg ->
+                            onError(msg)
+                        }
+                    )
+                }
             }
         )
     }
@@ -599,6 +635,23 @@ internal fun ClipboardScreenContent(
                     },
                     onError = { msg ->
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                )
+            },
+            onSaveImage = { name, newImageUri, direction, isSensitive, onComplete, onError ->
+                viewModel.updateClipboardImageItem(
+                    itemId = target.id,
+                    name = name,
+                    direction = direction,
+                    isSensitive = isSensitive,
+                    newImageUri = newImageUri,
+                    onSuccess = {
+                        onComplete()
+                        itemToEdit = null
+                        Toast.makeText(context, "تغییرات تصویر ذخیره شد", Toast.LENGTH_SHORT).show()
+                    },
+                    onError = { msg ->
+                        onError(msg)
                     }
                 )
             }

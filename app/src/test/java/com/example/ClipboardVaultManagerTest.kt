@@ -1,32 +1,46 @@
 package com.example
 
+import android.app.Application
 import android.content.Context
+import android.net.Uri
+import android.os.Looper
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.CartinoDatabase
 import com.example.data.local.ClipboardDao
 import com.example.data.model.ClipboardGroup
 import com.example.data.model.ClipboardItem
+import com.example.ui.CartinoViewModel
 import com.example.util.ClipboardCascadeDeleteResult
 import com.example.util.ClipboardCascadeStats
+import com.example.util.ClipboardMediaStorage
+import com.example.util.ClipboardMediaTooLargeException
 import com.example.util.ClipboardVaultManager
 import com.example.util.SecurityManager
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import kotlin.random.Random
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -36,6 +50,8 @@ class ClipboardVaultManagerTest {
     private lateinit var db: CartinoDatabase
     private lateinit var dao: ClipboardDao
     private val fileBackedDbName = "test_clipboard_disk.db"
+    private lateinit var mediaSourceTempDir: File
+    private lateinit var testMediaSecretKey: SecretKey
 
     @Before
     fun setup() {
@@ -45,13 +61,28 @@ class ClipboardVaultManagerTest {
             .clear()
             .commit()
         context.deleteDatabase(fileBackedDbName)
+        mediaSourceTempDir = File(context.cacheDir, "clipboard_vault_media_sources").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        ClipboardMediaStorage.getMediaDirectory(context).deleteRecursively()
+        ClipboardMediaStorage.getMediaDirectory(context)
 
         // Inject real AES-256 SecretKey into SecurityManager cache so encryptField/decryptField
         // exercise genuine AES/GCM/NoPadding without requiring hardware AndroidKeyStore on JVM.
         val keyGen = KeyGenerator.getInstance("AES")
         keyGen.init(256)
         val secretKey: SecretKey = keyGen.generateKey()
+        testMediaSecretKey = keyGen.generateKey()
         setSecurityManagerTestKey(secretKey)
+        ClipboardMediaStorage.setTestKeyProviderForTesting { testMediaSecretKey }
+        ClipboardMediaStorage.setTestAvailableSpaceProviderForTesting(null)
+
+        runBlocking {
+            val appDao = CartinoDatabase.getDatabase(context).clipboardDao()
+            appDao.clearAllItems()
+            appDao.clearAllGroups()
+        }
 
         db = Room.inMemoryDatabaseBuilder(context, CartinoDatabase::class.java)
             .allowMainThreadQueries()
@@ -61,9 +92,19 @@ class ClipboardVaultManagerTest {
 
     @After
     fun tearDown() {
+        runBlocking {
+            ClipboardVaultManager.awaitPendingJobsForTesting()
+            val appDao = CartinoDatabase.getDatabase(context).clipboardDao()
+            appDao.clearAllItems()
+            appDao.clearAllGroups()
+        }
         db.close()
         context.deleteDatabase(fileBackedDbName)
         setSecurityManagerTestKey(null)
+        ClipboardMediaStorage.setTestAvailableSpaceProviderForTesting(null)
+        ClipboardMediaStorage.setTestKeyProviderForTesting(null)
+        ClipboardMediaStorage.getMediaDirectory(context).deleteRecursively()
+        mediaSourceTempDir.deleteRecursively()
     }
 
     private fun setSecurityManagerTestKey(key: SecretKey?) {
@@ -370,5 +411,394 @@ class ClipboardVaultManagerTest {
         assertEquals("recorded-via-context", recorded!!.content)
         assertEquals(1, contextDb.clipboardDao().countRecentItems())
         contextDb.clipboardDao().clearAllItems()
+    }
+
+    @Test
+    fun savePermanentImageFromUri_encryptsMediaFile_insertsMediaRow_andFailsLoudWithoutPartialRow() = runBlocking {
+        val appDao = CartinoDatabase.getDatabase(context).clipboardDao()
+        val group = ClipboardGroup(id = "grp-perm-img", name = "تصاویر دائمی")
+        appDao.insertGroup(group)
+
+        val imageBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47) + Random(42).nextBytes(48 * 1024)
+        val sourceFile = createTempImageFile("manual_saved.png", imageBytes)
+        val expectedSha = sha256Hex(imageBytes)
+
+        val saved = ClipboardVaultManager.savePermanentImageFromUri(
+            context = context,
+            uri = Uri.fromFile(sourceFile),
+            groupId = group.id,
+            name = "اسکرین‌شات مهم",
+            isSensitive = true,
+            nowMillis = 5_000L
+        )
+
+        assertFalse(saved.isRecent)
+        assertTrue(saved.isImage)
+        assertEquals(group.id, saved.groupId)
+        assertEquals("اسکرین‌شات مهم", saved.name)
+        assertEquals("", saved.content)
+        assertEquals("image/png", saved.mimeType)
+        assertEquals(imageBytes.size.toLong(), saved.sizeBytes)
+        assertEquals(expectedSha, saved.sha256)
+        assertEquals(expectedSha, saved.contentHash)
+        assertNotNull(saved.storageName)
+        assertTrue(ClipboardMediaStorage.exists(context, saved.storageName!!))
+
+        val decrypted = ClipboardMediaStorage.openDecryptedInputStream(context, saved.storageName!!).use {
+            it.readBytes()
+        }
+        assertArrayEquals(imageBytes, decrypted)
+
+        // Insufficient space failure: must fail loud with Persian message and insert zero extra DB rows or files
+        ClipboardMediaStorage.setTestAvailableSpaceProviderForTesting { 64L }
+        try {
+            ClipboardVaultManager.savePermanentImageFromUri(
+                context = context,
+                uri = Uri.fromFile(sourceFile),
+                groupId = group.id,
+                name = "should-fail-space"
+            )
+            fail("Expected IOException on insufficient space")
+        } catch (expected: IOException) {
+            assertTrue(expected.message?.contains("فضای خالی") == true)
+        } finally {
+            ClipboardMediaStorage.setTestAvailableSpaceProviderForTesting(null)
+        }
+
+        // Size limit failure: >25MB (or custom limit) must fail loud without inserting DB row or leaving files
+        val overLimitFile = createTempImageFile("oversized.jpg", Random(99).nextBytes(2048))
+        try {
+            ClipboardVaultManager.savePermanentImageFromUri(
+                context = context,
+                uri = Uri.fromFile(overLimitFile),
+                groupId = group.id,
+                maxImageBytes = 1024L
+            )
+            fail("Expected ClipboardMediaTooLargeException on oversized image")
+        } catch (expected: ClipboardMediaTooLargeException) {
+            assertTrue(expected.message?.contains("سقف مجاز") == true)
+        }
+
+        assertEquals(1, appDao.getAllPermanentItemsList().size)
+        val diskFiles = ClipboardMediaStorage.getMediaDirectory(context).listFiles().orEmpty()
+        assertEquals(listOf(saved.storageName), diskFiles.map { it.name })
+    }
+
+    @Test
+    fun recordImageCopy_dedupesBySha256_bumpsUpdatedAt_andLeavesNoOrphanMediaFile() = runBlocking {
+        val appDao = CartinoDatabase.getDatabase(context).clipboardDao()
+        val imgOneBytes = Random(101).nextBytes(24 * 1024)
+        val imgTwoBytes = Random(202).nextBytes(18 * 1024)
+
+        val imgOneFileA = createTempImageFile("clip_one_a.png", imgOneBytes)
+        val imgOneFileB = createTempImageFile("clip_one_b.png", imgOneBytes)
+        val imgTwoFile = createTempImageFile("clip_two.webp", imgTwoBytes)
+
+        val first = ClipboardVaultManager.recordImageCopy(
+            context = context,
+            uri = Uri.fromFile(imgOneFileA),
+            nowMillis = 1_000L
+        )!!
+        val second = ClipboardVaultManager.recordImageCopy(
+            context = context,
+            uri = Uri.fromFile(imgTwoFile),
+            nowMillis = 2_000L
+        )!!
+
+        // Re-copying identical image bytes from another URI dedupes on sha256, bumps updatedAt, and leaves no orphan
+        val recopied = ClipboardVaultManager.recordImageCopy(
+            context = context,
+            uri = Uri.fromFile(imgOneFileB),
+            nowMillis = 5_000L
+        )!!
+
+        assertEquals(first.id, recopied.id)
+        assertEquals(first.storageName, recopied.storageName)
+        assertEquals(1_000L, recopied.createdAt)
+        assertEquals(5_000L, recopied.updatedAt)
+        assertEquals(2, appDao.countRecentItems())
+
+        val ordered = ClipboardVaultManager.observeRecentItems(context).first()
+        assertEquals(listOf(first.id, second.id), ordered.map { it.id })
+
+        val mediaFilesOnDisk = ClipboardMediaStorage.getMediaDirectory(context).listFiles().orEmpty()
+        assertEquals(setOf(first.storageName!!, second.storageName!!), mediaFilesOnDisk.map { it.name }.toSet())
+
+        val decrypted = ClipboardMediaStorage.openDecryptedInputStream(context, recopied.storageName!!).use {
+            it.readBytes()
+        }
+        assertArrayEquals(imgOneBytes, decrypted)
+    }
+
+    @Test
+    fun sweepExpiredRecent_context_deletesExpiredImageRowsAndMediaFiles_preservingFreshAndPermanent() = runBlocking {
+        val appDao = CartinoDatabase.getDatabase(context).clipboardDao()
+        val t0 = 100L * ClipboardVaultManager.HOUR_MILLIS
+        val hour = ClipboardVaultManager.HOUR_MILLIS
+        ClipboardVaultManager.setRecentTtlHours(context, 24)
+        ClipboardVaultManager.setRecentMaxCount(context, 25)
+
+        val expiredBytes = Random(1).nextBytes(4096)
+        val freshBytes = Random(2).nextBytes(4096)
+        val permBytes = Random(3).nextBytes(4096)
+
+        val expiredImg = ClipboardVaultManager.recordImageCopyFromBytes(
+            context = context,
+            bytes = expiredBytes,
+            mimeType = "image/png",
+            nowMillis = t0
+        )!!
+        val freshImg = ClipboardVaultManager.recordImageCopyFromBytes(
+            context = context,
+            bytes = freshBytes,
+            mimeType = "image/jpeg",
+            nowMillis = t0 + 2L * hour
+        )!!
+        val permImg = ClipboardVaultManager.savePermanentImageFromUri(
+            context = context,
+            uri = Uri.fromFile(createTempImageFile("perm_ttl.png", permBytes)),
+            groupId = null,
+            nowMillis = t0
+        )
+
+        val swept = ClipboardVaultManager.sweepExpiredRecent(
+            context = context,
+            nowMillis = t0 + 24L * hour + 1L
+        )
+
+        assertEquals(1, swept)
+        assertNull(appDao.getItemById(expiredImg.id))
+        assertFalse(ClipboardMediaStorage.exists(context, expiredImg.storageName!!))
+
+        assertNotNull(appDao.getItemById(freshImg.id))
+        assertTrue(ClipboardMediaStorage.exists(context, freshImg.storageName!!))
+        assertNotNull(appDao.getItemById(permImg.id))
+        assertTrue(ClipboardMediaStorage.exists(context, permImg.storageName!!))
+    }
+
+    @Test
+    fun enforceRecentLimit_andTextCopy_evictOldestImageRowAndDeleteMediaFileFromDisk() = runBlocking {
+        val appDao = CartinoDatabase.getDatabase(context).clipboardDao()
+        ClipboardVaultManager.setRecentMaxCount(context, 25)
+        ClipboardVaultManager.setRecentTtlHours(context, 24)
+
+        val img1 = ClipboardVaultManager.recordImageCopyFromBytes(
+            context = context,
+            bytes = Random(11).nextBytes(3072),
+            mimeType = "image/png",
+            nowMillis = 1_000L
+        )!!
+        val img2 = ClipboardVaultManager.recordImageCopyFromBytes(
+            context = context,
+            bytes = Random(22).nextBytes(3072),
+            mimeType = "image/png",
+            nowMillis = 2_000L
+        )!!
+        val img3 = ClipboardVaultManager.recordImageCopyFromBytes(
+            context = context,
+            bytes = Random(33).nextBytes(3072),
+            mimeType = "image/png",
+            nowMillis = 3_000L
+        )!!
+
+        val trimmedCount = ClipboardVaultManager.enforceRecentLimit(context, maxRecentCount = 2)
+        assertEquals(1, trimmedCount)
+        assertNull(appDao.getItemById(img1.id))
+        assertFalse(ClipboardMediaStorage.exists(context, img1.storageName!!))
+        assertTrue(ClipboardMediaStorage.exists(context, img2.storageName!!))
+        assertTrue(ClipboardMediaStorage.exists(context, img3.storageName!!))
+
+        // New text copy via Context when cap=2 also evicts oldest remaining image (img2) and cleans disk
+        ClipboardVaultManager.setRecentMaxCount(context, 2)
+        val textCopy = ClipboardVaultManager.recordCopy(
+            context = context,
+            content = "latest-text-pushing-img2",
+            nowMillis = 4_000L
+        )!!
+        assertNotNull(textCopy)
+        assertNull(appDao.getItemById(img2.id))
+        assertFalse(ClipboardMediaStorage.exists(context, img2.storageName!!))
+        assertNotNull(appDao.getItemById(img3.id))
+        assertTrue(ClipboardMediaStorage.exists(context, img3.storageName!!))
+    }
+
+    @Test
+    fun deleteGroupCascade_context_deletesSubtreeMediaFiles_preservingUnrelatedMedia() = runBlocking {
+        val appDao = CartinoDatabase.getDatabase(context).clipboardDao()
+        val root = ClipboardGroup(id = "g-img-root", name = "پوشه ریشه")
+        val child = ClipboardGroup(id = "g-img-child", name = "زیرپوشه", parentGroupId = root.id)
+        val unrelated = ClipboardGroup(id = "g-img-other", name = "متفرقه")
+        listOf(root, child, unrelated).forEach { appDao.insertGroup(it) }
+
+        val rootImg = ClipboardVaultManager.savePermanentImageFromUri(
+            context = context,
+            uri = Uri.fromFile(createTempImageFile("root.png", Random(301).nextBytes(2048))),
+            groupId = root.id
+        )
+        val childImg = ClipboardVaultManager.savePermanentImageFromUri(
+            context = context,
+            uri = Uri.fromFile(createTempImageFile("child.jpg", Random(302).nextBytes(2048))),
+            groupId = child.id
+        )
+        val otherBytes = Random(303).nextBytes(2048)
+        val unrelatedImg = ClipboardVaultManager.savePermanentImageFromUri(
+            context = context,
+            uri = Uri.fromFile(createTempImageFile("other.png", otherBytes)),
+            groupId = unrelated.id
+        )
+        val recentBytes = Random(304).nextBytes(2048)
+        val recentImg = ClipboardVaultManager.recordImageCopyFromBytes(
+            context = context,
+            bytes = recentBytes,
+            mimeType = "image/webp"
+        )!!
+
+        val result = ClipboardVaultManager.deleteGroupCascade(context, root.id)
+        assertEquals(ClipboardCascadeDeleteResult(deletedGroupCount = 2, deletedItemCount = 2), result)
+
+        assertNull(appDao.getItemById(rootImg.id))
+        assertNull(appDao.getItemById(childImg.id))
+        assertFalse(ClipboardMediaStorage.exists(context, rootImg.storageName!!))
+        assertFalse(ClipboardMediaStorage.exists(context, childImg.storageName!!))
+
+        assertNotNull(appDao.getItemById(unrelatedImg.id))
+        assertTrue(ClipboardMediaStorage.exists(context, unrelatedImg.storageName!!))
+        assertArrayEquals(
+            otherBytes,
+            ClipboardMediaStorage.openDecryptedInputStream(context, unrelatedImg.storageName!!).use { it.readBytes() }
+        )
+
+        assertNotNull(appDao.getItemById(recentImg.id))
+        assertTrue(ClipboardMediaStorage.exists(context, recentImg.storageName!!))
+    }
+
+    @Test
+    fun cleanupOrphanMediaFiles_andViewModelWrappers_manageSaveDeleteCascadeAndOrphans() = runBlocking {
+        val app = context.applicationContext as Application
+        val appDao = CartinoDatabase.getDatabase(app).clipboardDao()
+        val group = ClipboardGroup(id = "vm-grp-1", name = "گروه ویومدل")
+        val cascadeGroup = ClipboardGroup(id = "vm-grp-cascade", name = "گروه حذفی")
+        appDao.insertGroup(group)
+        appDao.insertGroup(cascadeGroup)
+
+        val viewModel = CartinoViewModel(app)
+
+        // 1) Manual save through CartinoViewModel
+        val savedBytes = Random(501).nextBytes(8192)
+        val savedLatch = CountDownLatch(1)
+        var vmSavedItem: ClipboardItem? = null
+        var vmError: String? = null
+        viewModel.saveClipboardImageFromUri(
+            uri = Uri.fromFile(createTempImageFile("vm_saved.png", savedBytes)),
+            groupId = group.id,
+            name = "  تصویر ویومدل  ",
+            isSensitive = true,
+            onSuccess = { item ->
+                vmSavedItem = item
+                savedLatch.countDown()
+            },
+            onError = { err ->
+                vmError = err
+                savedLatch.countDown()
+            }
+        )
+        awaitLatchWithMainLooper(savedLatch)
+        assertNull(vmError)
+        assertNotNull(vmSavedItem)
+        assertEquals("تصویر ویومدل", vmSavedItem!!.name)
+        assertTrue(vmSavedItem!!.isImage)
+        assertTrue(ClipboardMediaStorage.exists(app, vmSavedItem!!.storageName!!))
+
+        // 2) Inject orphan .cmedia & .part alongside referenced file -> cleanupOrphanClipboardMediaFiles removes only orphans
+        val mediaDir = ClipboardMediaStorage.getMediaDirectory(app)
+        val orphanMedia = File(mediaDir, "orphan_leftover_vm.cmedia").apply { writeBytes(ByteArray(400) { 0x5A }) }
+        val stalePart = File(mediaDir, "tmp_abandoned_vm.part").apply { writeBytes(ByteArray(250) { 0x6B }) }
+
+        val cleanupResult = viewModel.cleanupOrphanClipboardMediaFilesInternal()
+        assertEquals(2, cleanupResult.deletedCount)
+        assertEquals(650L, cleanupResult.freedBytes)
+        assertFalse(orphanMedia.exists())
+        assertFalse(stalePart.exists())
+        assertTrue(ClipboardMediaStorage.exists(app, vmSavedItem!!.storageName!!))
+
+        // 3) Single-item media-aware delete via CartinoViewModel
+        val deleteLatch = CountDownLatch(1)
+        viewModel.deleteClipboardItem(
+            item = vmSavedItem!!,
+            onSuccess = { deleteLatch.countDown() },
+            onError = { err ->
+                vmError = err
+                deleteLatch.countDown()
+            }
+        )
+        awaitLatchWithMainLooper(deleteLatch)
+        assertNull(appDao.getItemById(vmSavedItem!!.id))
+        assertFalse(ClipboardMediaStorage.exists(app, vmSavedItem!!.storageName!!))
+
+        // 4) Cascade group delete via CartinoViewModel deletes media file on disk
+        val cascadeImg = ClipboardVaultManager.savePermanentImageFromUri(
+            context = app,
+            uri = Uri.fromFile(createTempImageFile("vm_cascade.jpg", Random(502).nextBytes(4096))),
+            groupId = cascadeGroup.id
+        )
+        assertTrue(ClipboardMediaStorage.exists(app, cascadeImg.storageName!!))
+        val cascadeLatch = CountDownLatch(1)
+        var cascadeResult: ClipboardCascadeDeleteResult? = null
+        viewModel.deleteClipboardGroupCascade(
+            group = cascadeGroup,
+            onSuccess = { res ->
+                cascadeResult = res
+                cascadeLatch.countDown()
+            },
+            onError = { err ->
+                vmError = err
+                cascadeLatch.countDown()
+            }
+        )
+        awaitLatchWithMainLooper(cascadeLatch)
+        assertEquals(ClipboardCascadeDeleteResult(deletedGroupCount = 1, deletedItemCount = 1), cascadeResult)
+        assertNull(appDao.getItemById(cascadeImg.id))
+        assertFalse(ClipboardMediaStorage.exists(app, cascadeImg.storageName!!))
+    }
+
+    @Test
+    fun recordImageCopyAsync_whenInAppCaptureDisabled_returnsNullWithoutWritingMedia() = runBlocking {
+        val appDao = CartinoDatabase.getDatabase(context).clipboardDao()
+        ClipboardVaultManager.setInAppCopyCaptureEnabled(context, false)
+        val file = createTempImageFile("disabled_capture.png", Random(601).nextBytes(2048))
+
+        var callbackResult: ClipboardItem? = ClipboardItem(id = "sentinel")
+        ClipboardVaultManager.recordImageCopyAsync(
+            context = context,
+            uri = Uri.fromFile(file),
+            respectInAppCapturePref = true,
+            nowMillis = 12_345L
+        ) { result ->
+            callbackResult = result
+        }
+        ClipboardVaultManager.awaitPendingJobsForTesting()
+
+        assertNull(callbackResult)
+        assertEquals(0, appDao.countRecentItems())
+        assertEquals(0, ClipboardMediaStorage.getMediaDirectory(context).listFiles().orEmpty().size)
+    }
+
+    private fun createTempImageFile(name: String, bytes: ByteArray): File {
+        return File(mediaSourceTempDir, name).apply { writeBytes(bytes) }
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String {
+        return MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    private fun awaitLatchWithMainLooper(latch: CountDownLatch) {
+        val deadline = System.currentTimeMillis() + 10_000L
+        while (latch.count > 0 && System.currentTimeMillis() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            latch.await(20L, TimeUnit.MILLISECONDS)
+        }
+        assertEquals(0L, latch.count)
     }
 }

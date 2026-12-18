@@ -3,10 +3,13 @@ package com.example.util
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.Uri
+import android.webkit.MimeTypeMap
 import com.example.data.local.CartinoDatabase
 import com.example.data.local.ClipboardDao
 import com.example.data.model.ClipboardGroup
 import com.example.data.model.ClipboardItem
+import com.example.shizuku.ClipboardMonitorPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +20,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 data class ClipboardCascadeStats(
@@ -53,6 +58,10 @@ object ClipboardVaultManager {
         job.invokeOnCompletion { activeAsyncJobs.remove(job) }
         job.start()
         return job
+    }
+
+    internal fun launchTrackedMonitorIo(block: suspend CoroutineScope.() -> Unit): Job {
+        return launchTrackedIo(block)
     }
 
     internal suspend fun awaitPendingJobsForTesting() {
@@ -197,17 +206,19 @@ object ClipboardVaultManager {
         if (content.isBlank()) {
             return null
         }
-        if (respectInAppCapturePref && !isInAppCopyCaptureEnabled(context)) {
+        val appContext = context.applicationContext
+        if (respectInAppCapturePref && !isInAppCopyCaptureEnabled(appContext)) {
             return null
         }
-        return recordCopy(
-            dao = dao(context),
+        return recordCopyLocked(
+            appContext = appContext,
+            dao = dao(appContext),
             content = content,
             name = name,
             direction = direction,
             isSensitive = isSensitive,
-            maxRecentCount = getRecentMaxCount(context),
-            ttlHours = getRecentTtlHours(context),
+            maxRecentCount = getRecentMaxCount(appContext),
+            ttlHours = getRecentTtlHours(appContext),
             nowMillis = nowMillis
         )
     }
@@ -221,6 +232,28 @@ object ClipboardVaultManager {
         maxRecentCount: Int = DEFAULT_RECENT_MAX_COUNT,
         ttlHours: Int = DEFAULT_RECENT_TTL_HOURS,
         nowMillis: Long = System.currentTimeMillis()
+    ): ClipboardItem? = recordCopyLocked(
+        appContext = null,
+        dao = dao,
+        content = content,
+        name = name,
+        direction = direction,
+        isSensitive = isSensitive,
+        maxRecentCount = maxRecentCount,
+        ttlHours = ttlHours,
+        nowMillis = nowMillis
+    )
+
+    private suspend fun recordCopyLocked(
+        appContext: Context?,
+        dao: ClipboardDao,
+        content: String,
+        name: String,
+        direction: Int,
+        isSensitive: Boolean,
+        maxRecentCount: Int,
+        ttlHours: Int,
+        nowMillis: Long
     ): ClipboardItem? = clipboardMutex.withLock {
         if (content.isBlank()) return@withLock null
 
@@ -261,14 +294,293 @@ object ClipboardVaultManager {
         }
 
         val safeMaxCount = maxRecentCount.coerceAtLeast(1)
-        dao.trimRecentItemsToLimit(safeMaxCount)
+        trimRecentToLimitLocked(appContext, dao, safeMaxCount)
 
         if (ttlHours > 0) {
-            val cutoffMillis = nowMillis - ttlHours.toLong() * HOUR_MILLIS
-            dao.deleteExpiredRecentItems(cutoffMillis)
+            sweepExpiredRecentLocked(appContext, dao, ttlHours, nowMillis)
         }
 
         savedItem.copy(content = content)
+    }
+
+    fun recordImageCopyAsync(
+        context: Context,
+        uri: Uri,
+        name: String = "",
+        isSensitive: Boolean = false,
+        respectInAppCapturePref: Boolean = true,
+        maxImageBytes: Long = ClipboardMediaStorage.MAX_IMAGE_BYTES,
+        nowMillis: Long = System.currentTimeMillis(),
+        onComplete: ((ClipboardItem?) -> Unit)? = null
+    ): Job? {
+        val appContext = context.applicationContext
+        if (respectInAppCapturePref && !isInAppCopyCaptureEnabled(appContext)) {
+            onComplete?.invoke(null)
+            return null
+        }
+        return launchTrackedIo {
+            val saved = runCatching {
+                recordImageCopy(
+                    context = appContext,
+                    uri = uri,
+                    name = name,
+                    isSensitive = isSensitive,
+                    respectInAppCapturePref = respectInAppCapturePref,
+                    maxImageBytes = maxImageBytes,
+                    nowMillis = nowMillis
+                )
+            }.getOrNull()
+            onComplete?.invoke(saved)
+        }
+    }
+
+    fun recordImageCopyAsync(
+        context: Context,
+        storageName: String,
+        mimeType: String,
+        sizeBytes: Long,
+        sha256: String,
+        name: String = "",
+        isSensitive: Boolean = false,
+        respectInAppCapturePref: Boolean = false,
+        nowMillis: Long = System.currentTimeMillis(),
+        onComplete: ((ClipboardItem?) -> Unit)? = null
+    ): Job? {
+        val appContext = context.applicationContext
+        if (storageName.isBlank() || sha256.isBlank() || sizeBytes <= 0L) {
+            onComplete?.invoke(null)
+            return null
+        }
+        if (respectInAppCapturePref && !isInAppCopyCaptureEnabled(appContext)) {
+            onComplete?.invoke(null)
+            return null
+        }
+        return launchTrackedIo {
+            val saved = runCatching {
+                recordPreImportedImageCopy(
+                    context = appContext,
+                    storageName = storageName,
+                    mimeType = mimeType,
+                    sizeBytes = sizeBytes,
+                    sha256 = sha256,
+                    name = name,
+                    isSensitive = isSensitive,
+                    respectInAppCapturePref = respectInAppCapturePref,
+                    nowMillis = nowMillis
+                )
+            }.getOrNull()
+            onComplete?.invoke(saved)
+        }
+    }
+
+    suspend fun recordPreImportedImageCopy(
+        context: Context,
+        storageName: String,
+        mimeType: String,
+        sizeBytes: Long,
+        sha256: String,
+        name: String = "",
+        isSensitive: Boolean = false,
+        respectInAppCapturePref: Boolean = false,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ClipboardItem? = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        if (storageName.isBlank() || sha256.isBlank() || sizeBytes <= 0L) {
+            return@withContext null
+        }
+        if (respectInAppCapturePref && !isInAppCopyCaptureEnabled(appContext)) {
+            return@withContext null
+        }
+        val databaseDao = dao(appContext)
+        clipboardMutex.withLock {
+            val resolvedMimeType = resolveImageMimeType(mimeType, null)
+            val imported = ClipboardMediaImportResult(
+                storageName = storageName,
+                sizeBytes = sizeBytes,
+                sha256 = sha256,
+                mimeType = resolvedMimeType
+            )
+            persistRecordedImageLocked(
+                appContext = appContext,
+                dao = databaseDao,
+                imported = imported,
+                resolvedMimeType = resolvedMimeType,
+                name = name,
+                isSensitive = isSensitive,
+                maxRecentCount = getRecentMaxCount(appContext),
+                ttlHours = getRecentTtlHours(appContext),
+                nowMillis = nowMillis
+            )
+        }
+    }
+
+    suspend fun recordImageCopy(
+        context: Context,
+        uri: Uri,
+        name: String = "",
+        isSensitive: Boolean = false,
+        respectInAppCapturePref: Boolean = true,
+        maxImageBytes: Long = ClipboardMediaStorage.MAX_IMAGE_BYTES,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ClipboardItem? = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        if (respectInAppCapturePref && !isInAppCopyCaptureEnabled(appContext)) {
+            return@withContext null
+        }
+        val databaseDao = dao(appContext)
+        clipboardMutex.withLock {
+            val imported = ClipboardMediaStorage.importFromUri(
+                context = appContext,
+                uri = uri,
+                maxImageBytes = maxImageBytes
+            )
+            if (imported.sizeBytes <= 0L) {
+                runCatching { ClipboardMediaStorage.delete(appContext, imported.storageName) }
+                return@withLock null
+            }
+            val resolvedMimeType = resolveImageMimeType(imported.mimeType, uri)
+            persistRecordedImageLocked(
+                appContext = appContext,
+                dao = databaseDao,
+                imported = imported,
+                resolvedMimeType = resolvedMimeType,
+                name = name,
+                isSensitive = isSensitive,
+                maxRecentCount = getRecentMaxCount(appContext),
+                ttlHours = getRecentTtlHours(appContext),
+                nowMillis = nowMillis
+            )
+        }
+    }
+
+    suspend fun recordImageCopyFromBytes(
+        context: Context,
+        bytes: ByteArray,
+        mimeType: String = "image/png",
+        name: String = "",
+        isSensitive: Boolean = false,
+        respectInAppCapturePref: Boolean = true,
+        maxImageBytes: Long = ClipboardMediaStorage.MAX_IMAGE_BYTES,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ClipboardItem? = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        if (respectInAppCapturePref && !isInAppCopyCaptureEnabled(appContext)) {
+            return@withContext null
+        }
+        if (bytes.isEmpty()) {
+            return@withContext null
+        }
+        val databaseDao = dao(appContext)
+        clipboardMutex.withLock {
+            val resolvedMimeType = resolveImageMimeType(mimeType, null)
+            val imported = ClipboardMediaStorage.importFromBytes(
+                context = appContext,
+                bytes = bytes,
+                mimeType = resolvedMimeType,
+                maxImageBytes = maxImageBytes
+            )
+            persistRecordedImageLocked(
+                appContext = appContext,
+                dao = databaseDao,
+                imported = imported,
+                resolvedMimeType = resolvedMimeType,
+                name = name,
+                isSensitive = isSensitive,
+                maxRecentCount = getRecentMaxCount(appContext),
+                ttlHours = getRecentTtlHours(appContext),
+                nowMillis = nowMillis
+            )
+        }
+    }
+
+    private suspend fun persistRecordedImageLocked(
+        appContext: Context,
+        dao: ClipboardDao,
+        imported: ClipboardMediaImportResult,
+        resolvedMimeType: String,
+        name: String,
+        isSensitive: Boolean,
+        maxRecentCount: Int,
+        ttlHours: Int,
+        nowMillis: Long
+    ): ClipboardItem {
+        val candidateMediaToDelete = linkedSetOf<String>()
+        val savedItem = try {
+            val existingRecents = dao.findAllRecentByHash(imported.sha256)
+            if (existingRecents.isNotEmpty()) {
+                val primary = existingRecents.first()
+                val extraRows = existingRecents.drop(1)
+                if (extraRows.isNotEmpty()) {
+                    extraRows.mapNotNull { it.storageName?.takeIf(String::isNotBlank) }
+                        .forEach { candidateMediaToDelete.add(it) }
+                    dao.deleteItemsByIds(extraRows.map { it.id })
+                }
+                val existingStorageName = primary.storageName?.takeIf { it.isNotBlank() }
+                val keepExistingFile = existingStorageName != null &&
+                    ClipboardMediaStorage.exists(appContext, existingStorageName)
+                val chosenStorageName = if (keepExistingFile) {
+                    candidateMediaToDelete.add(imported.storageName)
+                    existingStorageName!!
+                } else {
+                    if (existingStorageName != null) {
+                        candidateMediaToDelete.add(existingStorageName)
+                    }
+                    imported.storageName
+                }
+                val updated = primary.copy(
+                    name = if (name.isNotBlank()) name else primary.name,
+                    content = "",
+                    direction = ClipboardItem.DIRECTION_AUTO,
+                    isSensitive = primary.isSensitive || isSensitive,
+                    isRecent = true,
+                    contentHash = imported.sha256,
+                    updatedAt = nowMillis,
+                    mimeType = if (primary.mimeType.startsWith("image/", ignoreCase = true)) {
+                        primary.mimeType
+                    } else {
+                        resolvedMimeType
+                    },
+                    storageName = chosenStorageName,
+                    sizeBytes = if (keepExistingFile && primary.sizeBytes > 0L) {
+                        primary.sizeBytes
+                    } else {
+                        imported.sizeBytes
+                    },
+                    sha256 = imported.sha256
+                )
+                dao.updateItem(updated)
+                updated
+            } else {
+                val inserted = ClipboardItem(
+                    groupId = null,
+                    name = name,
+                    content = "",
+                    direction = ClipboardItem.DIRECTION_AUTO,
+                    isSensitive = isSensitive,
+                    isRecent = true,
+                    contentHash = imported.sha256,
+                    createdAt = nowMillis,
+                    updatedAt = nowMillis,
+                    mimeType = resolvedMimeType,
+                    storageName = imported.storageName,
+                    sizeBytes = imported.sizeBytes,
+                    sha256 = imported.sha256
+                )
+                dao.insertItem(inserted)
+                inserted
+            }
+        } catch (t: Throwable) {
+            runCatching { ClipboardMediaStorage.delete(appContext, imported.storageName) }
+            throw t
+        }
+
+        val safeMaxCount = maxRecentCount.coerceAtLeast(1)
+        trimRecentToLimitLocked(appContext, dao, safeMaxCount)
+        if (ttlHours > 0) {
+            sweepExpiredRecentLocked(appContext, dao, ttlHours, nowMillis)
+        }
+        deleteMediaFilesIfUnreferenced(appContext, dao, candidateMediaToDelete)
+        return savedItem
     }
 
     fun readSystemClipboardText(context: Context): String? {
@@ -305,8 +617,54 @@ object ClipboardVaultManager {
                 }
             }
             sweepExpiredRecent(
-                dao = databaseDao,
-                ttlHours = getRecentTtlHours(appContext),
+                context = appContext,
+                nowMillis = nowMillis
+            )
+        }
+    }
+
+    fun onAppResumedUnlockedForImage(
+        context: Context,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Job {
+        val appContext = context.applicationContext
+        val shouldReadSystem = isReadSystemClipboardOnOpenEnabled(appContext)
+        val clipData = if (shouldReadSystem) {
+            runCatching {
+                val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.primaryClip
+            }.getOrNull()
+        } else {
+            null
+        }
+        val imageUri = clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+        val resolvedMime = if (imageUri != null) {
+            val resolverMime = runCatching { appContext.contentResolver.getType(imageUri) }.getOrNull()
+            val policyMime = ClipboardMonitorPolicy.extractMimeType(clipData)
+            when {
+                ClipboardMonitorPolicy.isSupportedImageMime(resolverMime) -> resolverMime!!.trim().lowercase()
+                ClipboardMonitorPolicy.isSupportedImageMime(policyMime) -> policyMime!!.trim().lowercase()
+                else -> null
+            }
+        } else {
+            null
+        }
+
+        return launchTrackedIo {
+            if (imageUri != null && resolvedMime != null) {
+                runCatching {
+                    recordImageCopy(
+                        context = appContext,
+                        uri = imageUri,
+                        name = "",
+                        isSensitive = false,
+                        respectInAppCapturePref = false,
+                        nowMillis = nowMillis
+                    )
+                }
+            }
+            sweepExpiredRecent(
+                context = appContext,
                 nowMillis = nowMillis
             )
         }
@@ -316,11 +674,15 @@ object ClipboardVaultManager {
         context: Context,
         nowMillis: Long = System.currentTimeMillis()
     ): Int {
-        return sweepExpiredRecent(
-            dao = dao(context),
-            ttlHours = getRecentTtlHours(context),
-            nowMillis = nowMillis
-        )
+        val appContext = context.applicationContext
+        return clipboardMutex.withLock {
+            sweepExpiredRecentLocked(
+                appContext = appContext,
+                dao = dao(appContext),
+                ttlHours = getRecentTtlHours(appContext),
+                nowMillis = nowMillis
+            )
+        }
     }
 
     suspend fun sweepExpiredRecent(
@@ -328,23 +690,75 @@ object ClipboardVaultManager {
         ttlHours: Int = DEFAULT_RECENT_TTL_HOURS,
         nowMillis: Long = System.currentTimeMillis()
     ): Int = clipboardMutex.withLock {
-        if (ttlHours <= 0) return@withLock 0
-        val cutoffMillis = nowMillis - ttlHours.toLong() * HOUR_MILLIS
-        dao.deleteExpiredRecentItems(cutoffMillis)
+        sweepExpiredRecentLocked(
+            appContext = null,
+            dao = dao,
+            ttlHours = ttlHours,
+            nowMillis = nowMillis
+        )
     }
 
     suspend fun enforceRecentLimit(
         context: Context,
         maxRecentCount: Int = getRecentMaxCount(context)
     ): Int {
-        return enforceRecentLimit(dao = dao(context), maxRecentCount = maxRecentCount)
+        val appContext = context.applicationContext
+        return clipboardMutex.withLock {
+            trimRecentToLimitLocked(
+                appContext = appContext,
+                dao = dao(appContext),
+                maxRecentCount = maxRecentCount
+            )
+        }
     }
 
     suspend fun enforceRecentLimit(
         dao: ClipboardDao,
         maxRecentCount: Int = DEFAULT_RECENT_MAX_COUNT
     ): Int = clipboardMutex.withLock {
-        dao.trimRecentItemsToLimit(maxRecentCount.coerceAtLeast(1))
+        trimRecentToLimitLocked(
+            appContext = null,
+            dao = dao,
+            maxRecentCount = maxRecentCount
+        )
+    }
+
+    private suspend fun sweepExpiredRecentLocked(
+        appContext: Context?,
+        dao: ClipboardDao,
+        ttlHours: Int,
+        nowMillis: Long
+    ): Int {
+        if (ttlHours <= 0) return 0
+        val cutoffMillis = nowMillis - ttlHours.toLong() * HOUR_MILLIS
+        val expiredStorageNames = if (appContext != null) {
+            dao.getExpiredRecentStorageNames(cutoffMillis)
+        } else {
+            emptyList()
+        }
+        val deletedCount = dao.deleteExpiredRecentItems(cutoffMillis)
+        if (appContext != null && expiredStorageNames.isNotEmpty()) {
+            deleteMediaFilesIfUnreferenced(appContext, dao, expiredStorageNames)
+        }
+        return deletedCount
+    }
+
+    private suspend fun trimRecentToLimitLocked(
+        appContext: Context?,
+        dao: ClipboardDao,
+        maxRecentCount: Int
+    ): Int {
+        val safeMaxCount = maxRecentCount.coerceAtLeast(1)
+        val outOfLimitStorageNames = if (appContext != null) {
+            dao.getOutOfLimitRecentStorageNames(safeMaxCount)
+        } else {
+            emptyList()
+        }
+        val deletedCount = dao.trimRecentItemsToLimit(safeMaxCount)
+        if (appContext != null && outOfLimitStorageNames.isNotEmpty()) {
+            deleteMediaFilesIfUnreferenced(appContext, dao, outOfLimitStorageNames)
+        }
+        return deletedCount
     }
 
     // ==========================================
@@ -449,6 +863,119 @@ object ClipboardVaultManager {
         item.copy(content = content)
     }
 
+    suspend fun savePermanentImageFromUri(
+        context: Context,
+        uri: Uri,
+        groupId: String? = null,
+        name: String = "",
+        isSensitive: Boolean = false,
+        direction: Int = ClipboardItem.DIRECTION_AUTO,
+        maxImageBytes: Long = ClipboardMediaStorage.MAX_IMAGE_BYTES,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ClipboardItem = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        val databaseDao = dao(appContext)
+        clipboardMutex.withLock {
+            val imported = ClipboardMediaStorage.importFromUri(
+                context = appContext,
+                uri = uri,
+                maxImageBytes = maxImageBytes
+            )
+            if (imported.sizeBytes <= 0L) {
+                runCatching { ClipboardMediaStorage.delete(appContext, imported.storageName) }
+                throw IOException("فایل تصویر انتخاب‌شده خالی است")
+            }
+            val resolvedMimeType = resolveImageMimeType(imported.mimeType, uri)
+            val item = ClipboardItem(
+                groupId = groupId,
+                name = name,
+                content = "",
+                direction = direction,
+                isSensitive = isSensitive,
+                isRecent = false,
+                contentHash = imported.sha256,
+                createdAt = nowMillis,
+                updatedAt = nowMillis,
+                mimeType = resolvedMimeType,
+                storageName = imported.storageName,
+                sizeBytes = imported.sizeBytes,
+                sha256 = imported.sha256
+            )
+            try {
+                databaseDao.insertItem(item)
+            } catch (t: Throwable) {
+                runCatching { ClipboardMediaStorage.delete(appContext, imported.storageName) }
+                throw t
+            }
+            item
+        }
+    }
+
+    suspend fun updatePermanentImageItem(
+        context: Context,
+        itemId: String,
+        name: String,
+        direction: Int = ClipboardItem.DIRECTION_AUTO,
+        isSensitive: Boolean,
+        newImageUri: Uri? = null,
+        maxImageBytes: Long = ClipboardMediaStorage.MAX_IMAGE_BYTES,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ClipboardItem = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        val databaseDao = dao(appContext)
+        clipboardMutex.withLock {
+            val existing = databaseDao.getItemById(itemId)
+                ?: throw IllegalStateException("آیتم تصویر یافت نشد")
+            val trimmedName = name.trim()
+
+            if (newImageUri == null) {
+                val updated = existing.copy(
+                    name = trimmedName,
+                    content = "",
+                    direction = direction,
+                    isSensitive = isSensitive,
+                    updatedAt = nowMillis
+                )
+                databaseDao.updateItem(updated)
+                return@withLock updated
+            }
+
+            val imported = ClipboardMediaStorage.importFromUri(
+                context = appContext,
+                uri = newImageUri,
+                maxImageBytes = maxImageBytes
+            )
+            if (imported.sizeBytes <= 0L) {
+                runCatching { ClipboardMediaStorage.delete(appContext, imported.storageName) }
+                throw IOException("فایل تصویر انتخاب‌شده خالی است")
+            }
+            val resolvedMimeType = resolveImageMimeType(imported.mimeType, newImageUri)
+            val oldStorageName = existing.storageName?.takeIf { it.isNotBlank() }
+            val updated = existing.copy(
+                name = trimmedName,
+                content = "",
+                direction = direction,
+                isSensitive = isSensitive,
+                contentHash = imported.sha256,
+                updatedAt = nowMillis,
+                mimeType = resolvedMimeType,
+                storageName = imported.storageName,
+                sizeBytes = imported.sizeBytes,
+                sha256 = imported.sha256
+            )
+            try {
+                databaseDao.updateItem(updated)
+            } catch (t: Throwable) {
+                runCatching { ClipboardMediaStorage.delete(appContext, imported.storageName) }
+                throw t
+            }
+            if (oldStorageName != null && oldStorageName != imported.storageName) {
+                deleteMediaFilesIfUnreferenced(appContext, databaseDao, listOf(oldStorageName))
+            }
+            updated
+        }
+    }
+
     // ==========================================
     // Decrypted Reactive Reads
     // ==========================================
@@ -541,14 +1068,71 @@ object ClipboardVaultManager {
         )
     }
 
+    suspend fun deleteItem(
+        context: Context,
+        item: ClipboardItem
+    ) = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        val databaseDao = dao(appContext)
+        clipboardMutex.withLock {
+            val current = databaseDao.getItemById(item.id)
+            val candidates = buildList {
+                item.storageName?.takeIf { it.isNotBlank() }?.let(::add)
+                current?.storageName?.takeIf { it.isNotBlank() }?.let(::add)
+            }
+            databaseDao.deleteItemById(item.id)
+            deleteMediaFilesIfUnreferenced(appContext, databaseDao, candidates)
+        }
+    }
+
+    suspend fun deleteItemById(
+        context: Context,
+        itemId: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        val databaseDao = dao(appContext)
+        clipboardMutex.withLock {
+            val existing = databaseDao.getItemById(itemId) ?: return@withLock false
+            val candidates = listOfNotNull(existing.storageName?.takeIf { it.isNotBlank() })
+            databaseDao.deleteItemById(itemId)
+            deleteMediaFilesIfUnreferenced(appContext, databaseDao, candidates)
+            true
+        }
+    }
+
+    suspend fun cleanupOrphanMediaFiles(context: Context): ClipboardMediaCleanupResult =
+        withContext(Dispatchers.IO) {
+            val appContext = context.applicationContext
+            val databaseDao = dao(appContext)
+            clipboardMutex.withLock {
+                val validStorageNames = databaseDao.getAllStorageNames().toSet()
+                ClipboardMediaStorage.cleanupOrphanFiles(appContext, validStorageNames)
+            }
+        }
+
     suspend fun deleteGroupCascade(
         context: Context,
         groupId: String
     ): ClipboardCascadeDeleteResult {
-        return deleteGroupCascade(dao(context), groupId)
+        val appContext = context.applicationContext
+        return deleteGroupCascadeLocked(
+            appContext = appContext,
+            dao = dao(appContext),
+            groupId = groupId
+        )
     }
 
     suspend fun deleteGroupCascade(
+        dao: ClipboardDao,
+        groupId: String
+    ): ClipboardCascadeDeleteResult = deleteGroupCascadeLocked(
+        appContext = null,
+        dao = dao,
+        groupId = groupId
+    )
+
+    private suspend fun deleteGroupCascadeLocked(
+        appContext: Context?,
         dao: ClipboardDao,
         groupId: String
     ): ClipboardCascadeDeleteResult = clipboardMutex.withLock {
@@ -557,10 +1141,68 @@ object ClipboardVaultManager {
         if (subtreeIds.isEmpty()) {
             return@withLock ClipboardCascadeDeleteResult(deletedGroupCount = 0, deletedItemCount = 0)
         }
+        val subtreeSet = subtreeIds.toSet()
+        val mediaCandidates = if (appContext != null) {
+            dao.getAllItemsList()
+                .asSequence()
+                .filter { it.groupId != null && it.groupId in subtreeSet }
+                .mapNotNull { it.storageName?.takeIf(String::isNotBlank) }
+                .distinct()
+                .toList()
+        } else {
+            emptyList()
+        }
         val deletedItems = dao.deleteGroupsAndItemsCascade(subtreeIds)
+        if (appContext != null && mediaCandidates.isNotEmpty()) {
+            deleteMediaFilesIfUnreferenced(appContext, dao, mediaCandidates)
+        }
         ClipboardCascadeDeleteResult(
             deletedGroupCount = subtreeIds.size,
             deletedItemCount = deletedItems
         )
+    }
+
+    private suspend fun deleteMediaFilesIfUnreferenced(
+        context: Context,
+        dao: ClipboardDao,
+        candidates: Collection<String>
+    ) {
+        val nonBlank = candidates.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.toSet()
+        if (nonBlank.isEmpty()) return
+        val stillReferenced = dao.getAllStorageNames().toSet()
+        for (name in nonBlank) {
+            if (name !in stillReferenced) {
+                runCatching { ClipboardMediaStorage.delete(context, name) }
+            }
+        }
+    }
+
+    internal fun resolveImageMimeType(rawMimeType: String, uri: Uri? = null): String {
+        val trimmed = rawMimeType.trim()
+        if (trimmed.startsWith("image/", ignoreCase = true)) {
+            return trimmed
+        }
+        val ext = uri?.lastPathSegment
+            ?.substringAfterLast('.', missingDelimiterValue = "")
+            ?.lowercase()
+            ?.takeIf { it.isNotBlank() }
+        if (ext != null) {
+            val guessed = runCatching {
+                MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            }.getOrNull()
+            if (!guessed.isNullOrBlank() && guessed.startsWith("image/", ignoreCase = true)) {
+                return guessed
+            }
+            when (ext) {
+                "png" -> return "image/png"
+                "jpg", "jpeg" -> return "image/jpeg"
+                "webp" -> return "image/webp"
+                "gif" -> return "image/gif"
+                "heic" -> return "image/heic"
+                "heif" -> return "image/heif"
+                "bmp" -> return "image/bmp"
+            }
+        }
+        return "image/*"
     }
 }

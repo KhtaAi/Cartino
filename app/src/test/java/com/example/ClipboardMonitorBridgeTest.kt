@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.CartinoDatabase
 import com.example.data.model.ClipboardItem
@@ -315,6 +316,14 @@ class ClipboardMonitorBridgeTest {
             override fun onClipboardTextChanged(text: String?) {
                 emitted.add(text)
             }
+
+            override fun onClipboardImageReceived(
+                pfd: ParcelFileDescriptor?,
+                mimeType: String?,
+                sizeBytes: Long,
+                sha256: String?,
+                sourcePackage: String?
+            ) = Unit
         }
         val callbackField = ClipboardMonitorUserService::class.java.getDeclaredField("callback")
         callbackField.isAccessible = true

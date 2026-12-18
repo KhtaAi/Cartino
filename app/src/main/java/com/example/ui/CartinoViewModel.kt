@@ -30,6 +30,7 @@ import com.example.util.ClipboardBackupPayload
 import com.example.util.ClipboardCascadeDeleteResult
 import com.example.util.ClipboardCascadeStats
 import com.example.util.ClipboardConflictInfo
+import com.example.util.ClipboardMediaCleanupResult
 import com.example.util.ClipboardMergeStrategy
 import com.example.util.ClipboardRestoreReport
 import com.example.util.ClipboardVaultManager
@@ -4288,6 +4289,60 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun saveClipboardImageFromUri(
+        uri: Uri,
+        groupId: String?,
+        name: String = "",
+        isSensitive: Boolean = false,
+        direction: Int = ClipboardItem.DIRECTION_AUTO,
+        onSuccess: (ClipboardItem) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val saved = ClipboardVaultManager.savePermanentImageFromUri(
+                    context = getApplication<Application>(),
+                    uri = uri,
+                    groupId = groupId,
+                    name = name.trim(),
+                    isSensitive = isSensitive,
+                    direction = direction
+                )
+                withContext(Dispatchers.Main) { onSuccess(saved) }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در ذخیره تصویر کلیپ‌بورد"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    fun updateClipboardImageItem(
+        itemId: String,
+        name: String,
+        direction: Int = ClipboardItem.DIRECTION_AUTO,
+        isSensitive: Boolean = false,
+        newImageUri: Uri? = null,
+        onSuccess: (ClipboardItem) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val saved = ClipboardVaultManager.updatePermanentImageItem(
+                    context = getApplication<Application>(),
+                    itemId = itemId,
+                    name = name.trim(),
+                    direction = direction,
+                    isSensitive = isSensitive,
+                    newImageUri = newImageUri
+                )
+                withContext(Dispatchers.Main) { onSuccess(saved) }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در ویرایش تصویر کلیپ‌بورد"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
     fun deleteClipboardItem(
         item: ClipboardItem,
         onSuccess: () -> Unit = {},
@@ -4295,7 +4350,7 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                clipboardDao.deleteItemById(item.id)
+                ClipboardVaultManager.deleteItem(getApplication<Application>(), item)
                 withContext(Dispatchers.Main) { onSuccess() }
             } catch (e: Throwable) {
                 val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در حذف آیتم کلیپ‌بورد"
@@ -4341,7 +4396,7 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val allGroups = clipboardDao.getAllGroupsList()
                 val subtreeIds = ClipboardVaultManager.collectGroupSubtreeIds(allGroups, group.id).toSet()
-                val result = ClipboardVaultManager.deleteGroupCascade(clipboardDao, group.id)
+                val result = ClipboardVaultManager.deleteGroupCascade(getApplication<Application>(), group.id)
                 if (_currentClipboardGroupId.value in subtreeIds) {
                     _currentClipboardGroupId.value = group.parentGroupId
                 }
@@ -4349,6 +4404,33 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
             } catch (e: Throwable) {
                 val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در حذف آبشاری لیست"
                 withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    internal suspend fun cleanupOrphanClipboardMediaFilesInternal(): ClipboardMediaCleanupResult {
+        return ClipboardVaultManager.cleanupOrphanMediaFiles(getApplication<Application>())
+    }
+
+    fun cleanupOrphanClipboardMediaFiles(
+        onSuccess: (deletedCount: Int, freedBytes: Long) -> Unit = { _, _ -> },
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val result = cleanupOrphanClipboardMediaFilesInternal()
+                SyncLogger.log(
+                    "CLIPBOARD_MEDIA",
+                    "پاکسازی فایل‌های یتیم رسانه کلیپ‌بورد انجام شد: ${result.deletedCount} فایل حذف شد، ${result.freedBytes} بایت آزاد شد"
+                )
+                withContext(Dispatchers.Main) {
+                    onSuccess(result.deletedCount, result.freedBytes)
+                }
+            } catch (e: Throwable) {
+                SyncLogger.log("CLIPBOARD_MEDIA", "خطا در پاکسازی فایل‌های یتیم رسانه کلیپ‌بورد: ${e.message}")
+                withContext(Dispatchers.Main) {
+                    onError("خطا در پاکسازی فایل‌های یتیم رسانه کلیپ‌بورد: ${e.localizedMessage}")
+                }
             }
         }
     }

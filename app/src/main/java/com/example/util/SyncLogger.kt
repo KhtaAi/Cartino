@@ -21,7 +21,8 @@ object SyncLogger {
         "CLIPBOARD_BACKUP",
         "TASK_REMINDER",
         "TASK_AUTOCLEAN",
-        "CLIPBOARD_MONITOR"
+        "CLIPBOARD_MONITOR",
+        "CLIPBOARD_MEDIA"
     )
 
     fun log(tag: String, message: String) {

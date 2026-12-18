@@ -487,6 +487,98 @@ class ClipboardBackupFormatTest {
         )
     }
 
+    @Test
+    fun buildPayload_excludesImageItems_whilePreservingTextItems() = runBlocking {
+        val group = ClipboardGroup(
+            id = "grp-media-mix",
+            name = "گروه ترکیبی",
+            createdAt = 1_000L
+        )
+        dao.insertGroup(group)
+
+        val permText = ClipboardVaultManager.savePermanentItem(
+            dao = dao,
+            content = "PERM_TEXT_SHOULD_EXPORT",
+            groupId = group.id,
+            name = "متن دائمی",
+            nowMillis = 2_000L
+        )!!
+        val recentText = ClipboardVaultManager.recordCopy(
+            dao = dao,
+            content = "RECENT_TEXT_SHOULD_EXPORT",
+            name = "متن اخیر",
+            nowMillis = 3_000L
+        )!!
+
+        val permImage = ClipboardItem(
+            id = "img-perm-1",
+            groupId = group.id,
+            name = "تصویر دائمی",
+            content = "",
+            direction = ClipboardItem.DIRECTION_AUTO,
+            isSensitive = false,
+            isRecent = false,
+            contentHash = "sha_perm_img_1",
+            createdAt = 4_000L,
+            updatedAt = 4_000L,
+            mimeType = "image/png",
+            storageName = "perm_image_1.cmedia",
+            sizeBytes = 2048L,
+            sha256 = "sha_perm_img_1"
+        )
+        val recentImage = ClipboardItem(
+            id = "img-recent-1",
+            groupId = null,
+            name = "تصویر اخیر",
+            content = "",
+            direction = ClipboardItem.DIRECTION_AUTO,
+            isSensitive = false,
+            isRecent = true,
+            contentHash = "sha_recent_img_1",
+            createdAt = 5_000L,
+            updatedAt = 5_000L,
+            mimeType = "image/jpeg",
+            storageName = "recent_image_1.cmedia",
+            sizeBytes = 4096L,
+            sha256 = "sha_recent_img_1"
+        )
+        dao.insertItem(permImage)
+        dao.insertItem(recentImage)
+
+        val payloadIncludeRecent = ClipboardBackupManager.buildPayload(
+            dao = dao,
+            includeRecent = true,
+            nowMillis = 10_000L
+        )
+        assertEquals(ClipboardBackupManager.FORMAT_VERSION, payloadIncludeRecent.version)
+        assertEquals(listOf(permText.id, recentText.id), payloadIncludeRecent.items.map { it.id })
+        assertFalse(payloadIncludeRecent.items.any { it.id == permImage.id || it.id == recentImage.id })
+
+        val payloadExcludeRecent = ClipboardBackupManager.buildPayload(
+            dao = dao,
+            includeRecent = false,
+            nowMillis = 10_000L
+        )
+        assertEquals(listOf(permText.id), payloadExcludeRecent.items.map { it.id })
+
+        // Verify .cclip write/read round-trip keeps format and restores only text items cleanly
+        val backupFile = File(tempDir, "text_only_with_images_in_db.cclip")
+        ClipboardBackupManager.writePayloadToUri(
+            context = context,
+            payload = payloadIncludeRecent,
+            targetUri = Uri.fromFile(backupFile),
+            password = validPassword
+        )
+        val readBack = ClipboardBackupManager.readBackupFromUri(
+            context = context,
+            sourceUri = Uri.fromFile(backupFile),
+            password = validPassword
+        )
+        assertEquals(ClipboardBackupPayload.KIND_CLIPBOARD_BACKUP, readBack.kind)
+        assertEquals(1, readBack.version)
+        assertEquals(listOf(permText.id, recentText.id), readBack.items.map { it.id })
+    }
+
     private fun createSamplePayload(itemCount: Int): ClipboardBackupPayload {
         val groups = listOf(
             ClipboardBackupGroup(

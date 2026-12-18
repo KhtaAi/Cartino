@@ -1,12 +1,14 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -19,6 +21,8 @@ import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Card
@@ -32,6 +36,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,6 +44,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -46,7 +54,13 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.example.data.model.ClipboardItem
+import com.example.util.ClipboardMediaStorage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ClipboardItemRow(
@@ -58,21 +72,26 @@ fun ClipboardItemRow(
     onViewClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var isMenuExpanded by remember { mutableStateOf(false) }
 
-    val displayTitle = remember(item.name, item.content, item.isSensitive) {
+    val displayTitle = remember(item.name, item.content, item.isSensitive, item.isImage) {
         when {
             item.name.isNotBlank() -> item.name
+            item.isImage && item.isSensitive -> "تصویر محرمانه"
+            item.isImage -> "تصویر"
             item.isSensitive -> "آیتم محرمانه"
             else -> item.content.trim().lineSequence().firstOrNull()?.takeIf { it.isNotBlank() } ?: "آیتم کلیپ‌بورد"
         }
     }
 
-    val previewText = remember(item.content, item.isSensitive, item.name) {
-        if (item.isSensitive) {
-            "••••••••"
-        } else {
-            item.content.trim()
+    val previewText = remember(item.content, item.isSensitive, item.isImage, item.sizeBytes) {
+        when {
+            item.isImage && item.isSensitive -> "تصویر محرمانه (برای مشاهده بزنید)"
+            item.isImage && item.sizeBytes > 0L -> "تصویر • ${formatClipboardMediaSize(item.sizeBytes)}"
+            item.isImage -> "تصویر رمزنگاری‌شده"
+            item.isSensitive -> "••••••••"
+            else -> item.content.trim()
         }
     }
 
@@ -106,18 +125,84 @@ fun ClipboardItemRow(
                 modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f),
-                    modifier = Modifier.size(42.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.ContentCopy,
-                            contentDescription = "کپی آیتم",
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(20.dp)
-                        )
+                if (item.isImage) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .testTag("clipboard_item_thumbnail_${item.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (item.isSensitive) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f))
+                                    .testTag("clipboard_item_thumbnail_mask_${item.id}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = "تصویر محرمانه قفل‌شده",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        } else {
+                            val storageName = item.storageName
+                            var thumbnailBytes by remember(item.id, storageName, item.updatedAt) {
+                                mutableStateOf<ByteArray?>(null)
+                            }
+                            LaunchedEffect(item.id, storageName, item.updatedAt) {
+                                thumbnailBytes = if (!storageName.isNullOrBlank()) {
+                                    withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            ClipboardMediaStorage.openDecryptedInputStream(context, storageName).use {
+                                                it.readBytes()
+                                            }
+                                        }.getOrNull()
+                                    }
+                                } else null
+                            }
+
+                            val fallbackPainter = rememberVectorPainter(Icons.Default.Image)
+                            if (thumbnailBytes != null) {
+                                val imageRequest = remember(thumbnailBytes) {
+                                    buildClipboardImageRequest(context, thumbnailBytes)
+                                }
+                                AsyncImage(
+                                    model = imageRequest,
+                                    contentDescription = displayTitle,
+                                    placeholder = fallbackPainter,
+                                    error = fallbackPainter,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Image,
+                                    contentDescription = displayTitle,
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f),
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.ContentCopy,
+                                contentDescription = "کپی آیتم",
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
 
@@ -150,20 +235,22 @@ fun ClipboardItemRow(
                         }
                     }
 
-                    if (previewText.isNotBlank() && (item.name.isNotBlank() || item.isSensitive)) {
+                    if (item.isImage || (previewText.isNotBlank() && (item.name.isNotBlank() || item.isSensitive))) {
                         Spacer(modifier = Modifier.height(3.dp))
-                        val contentDirection = when (item.direction) {
-                            ClipboardItem.DIRECTION_RTL -> LayoutDirection.Rtl
-                            ClipboardItem.DIRECTION_LTR -> LayoutDirection.Ltr
+                        val contentDirection = when {
+                            item.isImage -> LayoutDirection.Rtl
+                            item.direction == ClipboardItem.DIRECTION_RTL -> LayoutDirection.Rtl
+                            item.direction == ClipboardItem.DIRECTION_LTR -> LayoutDirection.Ltr
                             else -> LocalLayoutDirection.current
                         }
                         CompositionLocalProvider(LocalLayoutDirection provides contentDirection) {
                             Text(
                                 text = previewText,
                                 style = MaterialTheme.typography.bodySmall.copy(
-                                    textDirection = when (item.direction) {
-                                        ClipboardItem.DIRECTION_RTL -> TextDirection.Rtl
-                                        ClipboardItem.DIRECTION_LTR -> TextDirection.Ltr
+                                    textDirection = when {
+                                        item.isImage -> TextDirection.Rtl
+                                        item.direction == ClipboardItem.DIRECTION_RTL -> TextDirection.Rtl
+                                        item.direction == ClipboardItem.DIRECTION_LTR -> TextDirection.Ltr
                                         else -> TextDirection.Content
                                     }
                                 ),

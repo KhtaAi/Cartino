@@ -2,17 +2,23 @@ package com.example.shizuku
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentResolver
 import android.content.Context
+import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.IInterface
 import android.os.Parcel
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.RemoteException
+import android.provider.OpenableColumns
 import android.util.Log
 import androidx.annotation.Keep
 import androidx.annotation.VisibleForTesting
+import com.example.util.ClipboardMediaStorage
+import com.example.util.ClipboardMediaTooLargeException
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 
@@ -95,17 +101,70 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
         Log.d(TAG, "UserService clipboard listener stopped and released")
     }
 
+    @VisibleForTesting
+    internal var rejectedImageCount: Int = 0
+        private set
+
+    @VisibleForTesting
+    internal var contentResolverForTesting: ContentResolver? = null
+
+    @VisibleForTesting
+    internal var maxImageBytesForTesting: Long = ClipboardMediaStorage.MAX_IMAGE_BYTES
+
     private fun handleClipChangedFromSystemIClipboard() {
         val clipData = readPrimaryClipFromSystemIClipboard()
-        dispatchClipData(clipData)
+        val sourcePkg = readPrimaryClipSourceFromSystemIClipboard()
+        dispatchClipData(clipData, sourcePkg)
     }
 
     @VisibleForTesting
-    internal fun dispatchClipData(clipData: ClipData?) {
+    internal fun dispatchClipData(clipData: ClipData?, sourcePackageOverride: String? = null) {
+        if (clipData == null || clipData.itemCount <= 0) return
+
         val targetCallback: IClipboardMonitorCallback
-        val textToEmit: String
+        val resolver: ContentResolver?
         synchronized(stateLock) {
             targetCallback = callback ?: return
+            resolver = contentResolverForTesting ?: serviceContext?.contentResolver
+        }
+
+        val primaryItem = clipData.getItemAt(0)
+        val uri = primaryItem?.uri
+        if (uri != null) {
+            val resolvedMime = resolver
+                ?.let { runCatching { it.getType(uri) }.getOrNull() }
+                ?.takeIf { it.isNotBlank() }
+                ?: ClipboardMonitorPolicy.extractMimeType(clipData)
+
+            if (ClipboardMonitorPolicy.isSupportedImageMime(resolvedMime)) {
+                val sourcePackage = sourcePackageOverride
+                    ?.takeIf { it.isNotBlank() }
+                    ?: ClipboardMonitorPolicy.extractSourcePackage(clipData)
+                dispatchImageUri(
+                    targetCallback = targetCallback,
+                    resolver = resolver,
+                    uri = uri,
+                    mimeType = resolvedMime!!.trim().lowercase(),
+                    sourcePackage = sourcePackage
+                )
+                return
+            }
+
+            // If a URI has no text representation (e.g., application/pdf), reject quietly with diagnostic count.
+            if (ClipboardMonitorPolicy.extractPlainText(clipData) == null) {
+                rejectedImageCount++
+                Log.d(
+                    TAG,
+                    "Clipboard non-image URI skipped (mime=${resolvedMime ?: "unknown"}, count=$rejectedImageCount)"
+                )
+                return
+            }
+        }
+
+        val textToEmit: String
+        synchronized(stateLock) {
+            val currentCallback = callback ?: return
+            if (currentCallback !== targetCallback) return
             val extracted = ClipboardMonitorPolicy.extractPlainText(clipData) ?: return
             if (!ClipboardMonitorPolicy.shouldEmit(extracted, lastEmittedText)) {
                 return
@@ -121,6 +180,101 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
             stopMonitoring()
         } catch (_: Throwable) {
             stopMonitoring()
+        }
+    }
+
+    private fun dispatchImageUri(
+        targetCallback: IClipboardMonitorCallback,
+        resolver: ContentResolver?,
+        uri: Uri,
+        mimeType: String,
+        sourcePackage: String
+    ) {
+        if (resolver == null) {
+            rejectedImageCount++
+            Log.w(TAG, "Clipboard image rejected: no ContentResolver available (count=$rejectedImageCount)")
+            return
+        }
+        val maxBytes = maxImageBytesForTesting
+
+        // Pre-check OpenableColumns.SIZE before opening any PFD to avoid wasted I/O / IPC.
+        var reportedSizeBytes = -1L
+        runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (idx >= 0 && !cursor.isNull(idx)) {
+                        reportedSizeBytes = cursor.getLong(idx)
+                    }
+                }
+            }
+        }
+        if (reportedSizeBytes > maxBytes) {
+            rejectedImageCount++
+            Log.w(
+                TAG,
+                "Clipboard image rejected before opening PFD: sizeBytes=$reportedSizeBytes > limit=$maxBytes (count=$rejectedImageCount)"
+            )
+            return
+        }
+
+        // First read pass (privileged shell/root ContentResolver): stream with 64KB buffer to
+        // verify actual size <= 25MB and compute SHA-256.
+        var measurePfd: ParcelFileDescriptor? = null
+        val (sha256, actualSizeBytes) = try {
+            measurePfd = resolver.openFileDescriptor(uri, "r")
+            if (measurePfd == null) {
+                rejectedImageCount++
+                Log.w(TAG, "Clipboard image rejected: openFileDescriptor returned null (count=$rejectedImageCount)")
+                return
+            }
+            ParcelFileDescriptor.AutoCloseInputStream(measurePfd).use { inputStream ->
+                ClipboardMonitorPolicy.computeSha256FromStream(
+                    inputStream = inputStream,
+                    sizeLimitBytes = maxBytes
+                )
+            }
+        } catch (e: ClipboardMediaTooLargeException) {
+            rejectedImageCount++
+            Log.w(TAG, "Clipboard image rejected during stream: over limit $maxBytes bytes (count=$rejectedImageCount)")
+            return
+        } catch (t: Throwable) {
+            rejectedImageCount++
+            Log.w(TAG, "Clipboard image rejected during stream: ${t.javaClass.simpleName} (count=$rejectedImageCount)")
+            return
+        } finally {
+            runCatching { measurePfd?.close() }
+        }
+
+        if (actualSizeBytes <= 0L) {
+            rejectedImageCount++
+            Log.w(TAG, "Clipboard image rejected: empty payload (count=$rejectedImageCount)")
+            return
+        }
+
+        // Second PFD opened fresh for synchronous Binder transfer to app process.
+        var transferPfd: ParcelFileDescriptor? = null
+        try {
+            transferPfd = resolver.openFileDescriptor(uri, "r")
+            if (transferPfd == null) {
+                rejectedImageCount++
+                Log.w(TAG, "Clipboard image rejected: transfer openFileDescriptor returned null (count=$rejectedImageCount)")
+                return
+            }
+            targetCallback.onClipboardImageReceived(
+                transferPfd,
+                mimeType,
+                actualSizeBytes,
+                sha256,
+                sourcePackage
+            )
+        } catch (e: RemoteException) {
+            Log.w(TAG, "Image callback IPC failed (${e.javaClass.simpleName}); stopping UserService listener")
+            stopMonitoring()
+        } catch (_: Throwable) {
+            stopMonitoring()
+        } finally {
+            runCatching { transferPfd?.close() }
         }
     }
 
@@ -247,6 +401,27 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                 userId = systemUserId
             )
             getMethod.invoke(iClipboard, *args) as? ClipData
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readPrimaryClipSourceFromSystemIClipboard(): String? {
+        val iClipboard = systemIClipboard ?: return null
+        return try {
+            val getMethod = findBestIClipboardMethod(
+                iClipboard.javaClass,
+                "getPrimaryClipSource",
+                listenerInterface = null
+            ) ?: return null
+            val args = buildMethodArgs(
+                parameterTypes = getMethod.parameterTypes,
+                listenerProxy = null,
+                listenerInterface = null,
+                callingPackage = systemCallingPackage,
+                userId = systemUserId
+            )
+            getMethod.invoke(iClipboard, *args) as? String
         } catch (_: Throwable) {
             null
         }

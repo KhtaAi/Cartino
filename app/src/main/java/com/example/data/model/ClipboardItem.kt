@@ -17,8 +17,15 @@ data class ClipboardItem(
     val isRecent: Boolean = false,
     val contentHash: String = "",
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val mimeType: String = MIME_TYPE_TEXT_PLAIN,
+    val storageName: String? = null,
+    val sizeBytes: Long = 0L,
+    val sha256: String = ""
 ) {
+    val isImage: Boolean
+        get() = mimeType.startsWith("image/", ignoreCase = true) && !storageName.isNullOrBlank()
+
     /**
      * Encrypts [content] using [SecurityManager.encryptField].
      * Already-encrypted values (prefixed with "ENC:") and blank strings are returned unchanged.
@@ -38,6 +45,7 @@ data class ClipboardItem(
         const val DIRECTION_AUTO = 0
         const val DIRECTION_RTL = 1
         const val DIRECTION_LTR = 2
+        const val MIME_TYPE_TEXT_PLAIN = "text/plain"
 
         fun computeContentHash(plainContent: String): String {
             val digest = MessageDigest.getInstance("SHA-256")

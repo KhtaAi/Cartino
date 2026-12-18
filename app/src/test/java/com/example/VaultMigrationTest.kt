@@ -16,6 +16,7 @@ import com.example.data.local.MIGRATION_8_9
 import com.example.data.local.MIGRATION_9_10
 import com.example.data.local.MIGRATION_10_11
 import com.example.data.local.MIGRATION_11_12
+import com.example.data.local.MIGRATION_12_13
 import com.example.data.model.VaultFile
 import com.example.data.model.VaultGroup
 import kotlinx.coroutines.runBlocking
@@ -99,9 +100,9 @@ class VaultMigrationTest {
         )
         helper.writableDatabase.close()
 
-        // 2. Open with Room using MIGRATION_8_9..MIGRATION_11_12 (triggers strict Room schema validation)
+        // 2. Open with Room using MIGRATION_8_9..MIGRATION_12_13 (triggers strict Room schema validation)
         val db = Room.databaseBuilder(context, CartinoDatabase::class.java, testDbName)
-            .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12)
+            .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13)
             .allowMainThreadQueries()
             .build()
 

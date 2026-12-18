@@ -112,6 +112,15 @@ val MIGRATION_11_12 = object : Migration(11, 12) {
     }
 }
 
+val MIGRATION_12_13 = object : Migration(12, 13) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE clipboard_items ADD COLUMN mimeType TEXT NOT NULL DEFAULT 'text/plain'")
+        db.execSQL("ALTER TABLE clipboard_items ADD COLUMN storageName TEXT")
+        db.execSQL("ALTER TABLE clipboard_items ADD COLUMN sizeBytes INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE clipboard_items ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''")
+    }
+}
+
 @Database(
     entities = [
         BankCard::class,
@@ -127,7 +136,7 @@ val MIGRATION_11_12 = object : Migration(11, 12) {
         ClipboardGroup::class,
         ClipboardItem::class
     ],
-    version = 12,
+    version = 13,
     exportSchema = false
 )
 @TypeConverters(DocumentTypeConverter::class)
@@ -159,7 +168,8 @@ abstract class CartinoDatabase : RoomDatabase() {
                     MIGRATION_8_9,
                     MIGRATION_9_10,
                     MIGRATION_10_11,
-                    MIGRATION_11_12
+                    MIGRATION_11_12,
+                    MIGRATION_12_13
                 )
                 .build()
                 INSTANCE = instance
