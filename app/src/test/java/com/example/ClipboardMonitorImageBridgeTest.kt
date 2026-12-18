@@ -136,7 +136,6 @@ class ClipboardMonitorImageBridgeTest {
         val bytes: ByteArray,
         val mimeType: String?,
         val sizeBytes: Long,
-        val sha256: String?,
         val sourcePackage: String?
     )
 
@@ -251,7 +250,6 @@ class ClipboardMonitorImageBridgeTest {
                     pfd: ParcelFileDescriptor?,
                     mimeType: String?,
                     sizeBytes: Long,
-                    sha256: String?,
                     sourcePackage: String?
                 ) {
                     assertNotNull(pfd)
@@ -261,7 +259,6 @@ class ClipboardMonitorImageBridgeTest {
                             bytes = streamedBytes,
                             mimeType = mimeType,
                             sizeBytes = sizeBytes,
-                            sha256 = sha256,
                             sourcePackage = sourcePackage
                         )
                     )
@@ -277,9 +274,9 @@ class ClipboardMonitorImageBridgeTest {
         assertArrayEquals(imageBytes, call.bytes)
         assertEquals("image/png", call.mimeType)
         assertEquals(imageBytes.size.toLong(), call.sizeBytes)
-        assertEquals(expectedSha, call.sha256)
+        assertEquals(expectedSha, sha256Hex(call.bytes))
         assertEquals("com.source.gallery", call.sourcePackage)
-        assertEquals(2, provider.openFileCallCount)
+        assertEquals(1, provider.openFileCallCount)
         assertTrue(provider.openedPfds.all { it.closed })
     }
 
@@ -314,11 +311,10 @@ class ClipboardMonitorImageBridgeTest {
                     pfd: ParcelFileDescriptor?,
                     mimeType: String?,
                     sizeBytes: Long,
-                    sha256: String?,
                     sourcePackage: String?
                 ) {
                     receivedImages.add(
-                        ReceivedImageCall(ByteArray(0), mimeType, sizeBytes, sha256, sourcePackage)
+                        ReceivedImageCall(ByteArray(0), mimeType, sizeBytes, sourcePackage)
                     )
                 }
             }
@@ -357,7 +353,6 @@ class ClipboardMonitorImageBridgeTest {
                     pfd: ParcelFileDescriptor?,
                     mimeType: String?,
                     sizeBytes: Long,
-                    sha256: String?,
                     sourcePackage: String?
                 ) {
                     imageCallbacks++
@@ -424,7 +419,6 @@ class ClipboardMonitorImageBridgeTest {
             trackedPfd,
             "image/png",
             pngBytes.size.toLong(),
-            expectedSha,
             "com.example.photos"
         )
         ClipboardVaultManager.awaitPendingJobsForTesting()
@@ -470,7 +464,6 @@ class ClipboardMonitorImageBridgeTest {
             secondTrackedPfd,
             "image/png",
             pngBytes.size.toLong(),
-            expectedSha,
             "com.example.photos"
         )
         ClipboardVaultManager.awaitPendingJobsForTesting()
@@ -505,7 +498,6 @@ class ClipboardMonitorImageBridgeTest {
             trackedPfd,
             "image/jpeg",
             imageFile.length(),
-            sha256Hex(imageFile.readBytes()),
             "com.example.disabled"
         )
         ShadowLooper.idleMainLooper()
@@ -542,7 +534,6 @@ class ClipboardMonitorImageBridgeTest {
             trackedPfd,
             "image/webp",
             imageBytes.size.toLong(),
-            sha256Hex(imageBytes),
             "com.example.camera"
         )
         ClipboardVaultManager.awaitPendingJobsForTesting()

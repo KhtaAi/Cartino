@@ -8,6 +8,7 @@ import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.File
+import java.io.InputStream
 import java.util.UUID
 import com.example.data.local.CartinoDatabase
 import com.example.data.model.BankCard
@@ -2000,6 +2001,10 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         }
 
         false
+    }
+
+    fun openVaultFileDecryptedStream(file: VaultFile): InputStream {
+        return VaultStorageManager.openDecryptedInputStream(getApplication(), file.storageName)
     }
 
     fun deleteVaultFile(

@@ -7,6 +7,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Binder
 import android.os.Build
+import android.os.DeadObjectException
 import android.os.IBinder
 import android.os.IInterface
 import android.os.Parcel
@@ -18,7 +19,8 @@ import android.util.Log
 import androidx.annotation.Keep
 import androidx.annotation.VisibleForTesting
 import com.example.util.ClipboardMediaStorage
-import com.example.util.ClipboardMediaTooLargeException
+import java.io.FileNotFoundException
+import java.io.IOException
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 
@@ -39,10 +41,13 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
 
     private var callback: IClipboardMonitorCallback? = null
     private var lastEmittedText: String? = null
+    private var lastEmittedImageKey: String? = null
     private var isListenerRegistered: Boolean = false
 
     // Direct shell-UID IClipboard binder reflection state
     private var systemIClipboard: Any? = null
+    private var systemClipboardBinder: IBinder? = null
+    private var systemDeathRecipient: IBinder.DeathRecipient? = null
     private var systemListenerProxy: Any? = null
     private var systemCallingPackage: String = SHELL_PACKAGE_NAME
     private var systemUserId: Int = 0
@@ -60,21 +65,34 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
     }
 
     override fun startMonitoring(callback: IClipboardMonitorCallback?) {
+        val shouldCompensatoryRead: Boolean
         synchronized(stateLock) {
             if (callback == null) {
                 stopMonitoringInternal()
                 return
             }
             this.callback = callback
-            if (isListenerRegistered) {
-                return
-            }
-            if (attachSystemIClipboardListener() || attachFallbackClipboardManagerListener()) {
-                isListenerRegistered = true
-                Log.d(TAG, "UserService clipboard listener registered")
+            if (isListenerRegistered && isAttachedListenerAliveLocked()) {
+                Log.d(TAG, "UserService clipboard listener already active; refreshing callback")
+                shouldCompensatoryRead = true
             } else {
-                Log.w(TAG, "UserService could not attach clipboard listener")
+                if (isListenerRegistered) {
+                    detachSystemIClipboardListener()
+                    detachFallbackClipboardManagerListener()
+                    isListenerRegistered = false
+                }
+                if (attachSystemIClipboardListener() || attachFallbackClipboardManagerListener()) {
+                    isListenerRegistered = true
+                    shouldCompensatoryRead = true
+                    Log.d(TAG, "UserService clipboard listener registered")
+                } else {
+                    shouldCompensatoryRead = false
+                    Log.w(TAG, "UserService could not attach clipboard listener")
+                }
             }
+        }
+        if (shouldCompensatoryRead) {
+            performCompensatoryRead()
         }
     }
 
@@ -97,8 +115,66 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
         detachFallbackClipboardManagerListener()
         callback = null
         lastEmittedText = null
+        lastEmittedImageKey = null
         isListenerRegistered = false
         Log.d(TAG, "UserService clipboard listener stopped and released")
+    }
+
+    private fun isAttachedListenerAliveLocked(): Boolean {
+        if (systemIClipboard != null) {
+            val binder = systemClipboardBinder ?: return false
+            return runCatching { binder.isBinderAlive && binder.pingBinder() }.getOrDefault(false)
+        }
+        return fallbackClipboardManager != null && fallbackListener != null
+    }
+
+    private fun reattachListenerAfterSystemDeath() {
+        val shouldRead: Boolean
+        synchronized(stateLock) {
+            if (callback == null) {
+                isListenerRegistered = false
+                return
+            }
+            detachSystemIClipboardListener()
+            detachFallbackClipboardManagerListener()
+            isListenerRegistered = attachSystemIClipboardListener() || attachFallbackClipboardManagerListener()
+            shouldRead = isListenerRegistered
+        }
+        if (shouldRead) {
+            performCompensatoryRead()
+        }
+    }
+
+    private fun performCompensatoryRead() {
+        try {
+            val (clipData, sourcePkg) = readCurrentPrimaryClip()
+            if (clipData != null && clipData.itemCount > 0) {
+                dispatchClipData(clipData, sourcePkg)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Compensatory clipboard read failed (${t.javaClass.simpleName})")
+        }
+    }
+
+    private fun readCurrentPrimaryClip(): Pair<ClipData?, String?> {
+        primaryClipOverrideForTesting?.let { return it.invoke() }
+        val sysClipboard: Any?
+        val fallbackMgr: ClipboardManager?
+        synchronized(stateLock) {
+            if (callback == null) return null to null
+            sysClipboard = systemIClipboard
+            fallbackMgr = fallbackClipboardManager
+        }
+        if (sysClipboard != null) {
+            val clip = readPrimaryClipFromSystemIClipboard()
+            val src = readPrimaryClipSourceFromSystemIClipboard()
+            return clip to src
+        }
+        if (fallbackMgr != null) {
+            val clip = runCatching { fallbackMgr.primaryClip }.getOrNull()
+            return clip to null
+        }
+        return null to null
     }
 
     @VisibleForTesting
@@ -106,15 +182,36 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
         private set
 
     @VisibleForTesting
+    internal var retryAttemptCount: Int = 0
+        private set
+
+    @VisibleForTesting
+    internal val isListenerActiveForTesting: Boolean
+        get() = synchronized(stateLock) { isListenerRegistered && callback != null }
+
+    @VisibleForTesting
     internal var contentResolverForTesting: ContentResolver? = null
 
     @VisibleForTesting
     internal var maxImageBytesForTesting: Long = ClipboardMediaStorage.MAX_IMAGE_BYTES
 
+    @VisibleForTesting
+    internal var retryDelaysMsForTesting: List<Long> = DEFAULT_RETRY_DELAYS_MS
+
+    @VisibleForTesting
+    internal var sleepForTesting: ((Long) -> Unit)? = null
+
+    @VisibleForTesting
+    internal var primaryClipOverrideForTesting: (() -> Pair<ClipData?, String?>)? = null
+
     private fun handleClipChangedFromSystemIClipboard() {
-        val clipData = readPrimaryClipFromSystemIClipboard()
-        val sourcePkg = readPrimaryClipSourceFromSystemIClipboard()
-        dispatchClipData(clipData, sourcePkg)
+        try {
+            val clipData = readPrimaryClipFromSystemIClipboard()
+            val sourcePkg = readPrimaryClipSourceFromSystemIClipboard()
+            dispatchClipData(clipData, sourcePkg)
+        } catch (t: Throwable) {
+            Log.w(TAG, "System IClipboard dispatch error (${t.javaClass.simpleName})")
+        }
     }
 
     @VisibleForTesting
@@ -131,16 +228,16 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
         val primaryItem = clipData.getItemAt(0)
         val uri = primaryItem?.uri
         if (uri != null) {
-            val resolvedMime = resolver
-                ?.let { runCatching { it.getType(uri) }.getOrNull() }
-                ?.takeIf { it.isNotBlank() }
-                ?: ClipboardMonitorPolicy.extractMimeType(clipData)
+            val resolvedMime = ClipboardMonitorPolicy.resolveImageOrClipMimeType(clipData) { targetUri ->
+                resolver?.getType(targetUri)
+            }
 
             if (ClipboardMonitorPolicy.isSupportedImageMime(resolvedMime)) {
                 val sourcePackage = sourcePackageOverride
                     ?.takeIf { it.isNotBlank() }
                     ?: ClipboardMonitorPolicy.extractSourcePackage(clipData)
                 dispatchImageUri(
+                    clipData = clipData,
                     targetCallback = targetCallback,
                     resolver = resolver,
                     uri = uri,
@@ -170,20 +267,24 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                 return
             }
             lastEmittedText = extracted
+            lastEmittedImageKey = null
             textToEmit = extracted
         }
 
         try {
             targetCallback.onClipboardTextChanged(textToEmit)
+        } catch (e: DeadObjectException) {
+            Log.w(TAG, "Text callback binder dead (${e.javaClass.simpleName}); stopping UserService listener")
+            stopMonitoring()
         } catch (e: RemoteException) {
-            Log.w(TAG, "Callback IPC failed (${e.javaClass.simpleName}); stopping UserService listener")
-            stopMonitoring()
-        } catch (_: Throwable) {
-            stopMonitoring()
+            Log.w(TAG, "Text callback IPC failed (${e.javaClass.simpleName}); keeping listener alive")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Text callback failed (${t.javaClass.simpleName}); keeping listener alive")
         }
     }
 
     private fun dispatchImageUri(
+        clipData: ClipData,
         targetCallback: IClipboardMonitorCallback,
         resolver: ContentResolver?,
         uri: Uri,
@@ -192,7 +293,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
     ) {
         if (resolver == null) {
             rejectedImageCount++
-            Log.w(TAG, "Clipboard image rejected: no ContentResolver available (count=$rejectedImageCount)")
+            Log.w(TAG, "Clipboard image rejected: no_resolver (count=$rejectedImageCount)")
             return
         }
         val maxBytes = maxImageBytesForTesting
@@ -213,68 +314,125 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
             rejectedImageCount++
             Log.w(
                 TAG,
-                "Clipboard image rejected before opening PFD: sizeBytes=$reportedSizeBytes > limit=$maxBytes (count=$rejectedImageCount)"
+                "Clipboard image rejected before opening PFD: over_limit (count=$rejectedImageCount)"
             )
             return
         }
 
-        // First read pass (privileged shell/root ContentResolver): stream with 64KB buffer to
-        // verify actual size <= 25MB and compute SHA-256.
-        var measurePfd: ParcelFileDescriptor? = null
-        val (sha256, actualSizeBytes) = try {
-            measurePfd = resolver.openFileDescriptor(uri, "r")
-            if (measurePfd == null) {
-                rejectedImageCount++
-                Log.w(TAG, "Clipboard image rejected: openFileDescriptor returned null (count=$rejectedImageCount)")
+        val dedupeKey = ClipboardMonitorPolicy.buildImageClipDedupeKey(
+            clipData = clipData,
+            uri = uri,
+            mimeType = mimeType,
+            reportedSizeBytes = reportedSizeBytes
+        )
+        synchronized(stateLock) {
+            val currentCallback = callback ?: return
+            if (currentCallback !== targetCallback) return
+            if (dedupeKey == lastEmittedImageKey) {
                 return
             }
-            ParcelFileDescriptor.AutoCloseInputStream(measurePfd).use { inputStream ->
-                ClipboardMonitorPolicy.computeSha256FromStream(
-                    inputStream = inputStream,
-                    sizeLimitBytes = maxBytes
+        }
+
+        val delays = retryDelaysMsForTesting
+        val maxAttempts = delays.size + 1
+
+        for (attempt in 0 until maxAttempts) {
+            synchronized(stateLock) {
+                if (callback !== targetCallback) return
+            }
+
+            var transferPfd: ParcelFileDescriptor? = null
+            var shouldRetry = false
+            var failureReason = "unknown"
+
+            try {
+                transferPfd = resolver.openFileDescriptor(uri, "r")
+                if (transferPfd == null) {
+                    failureReason = "null_pfd"
+                    shouldRetry = true
+                } else {
+                    val statSize = runCatching { transferPfd.statSize }.getOrDefault(-1L)
+                    if (statSize > maxBytes) {
+                        rejectedImageCount++
+                        Log.w(
+                            TAG,
+                            "Clipboard image rejected before IPC: over_limit (count=$rejectedImageCount)"
+                        )
+                        return
+                    }
+                    val transferSizeBytes = if (reportedSizeBytes >= 0L) reportedSizeBytes else -1L
+                    try {
+                        targetCallback.onClipboardImageReceived(
+                            transferPfd,
+                            mimeType,
+                            transferSizeBytes,
+                            sourcePackage
+                        )
+                        synchronized(stateLock) {
+                            if (callback === targetCallback) {
+                                lastEmittedImageKey = dedupeKey
+                                lastEmittedText = null
+                            }
+                        }
+                        return
+                    } catch (e: DeadObjectException) {
+                        Log.w(
+                            TAG,
+                            "Image callback binder dead (${e.javaClass.simpleName}); stopping UserService listener"
+                        )
+                        stopMonitoring()
+                        return
+                    } catch (t: Throwable) {
+                        rejectedImageCount++
+                        Log.w(
+                            TAG,
+                            "Image callback failed (${t.javaClass.simpleName}); keeping listener alive (count=$rejectedImageCount)"
+                        )
+                        return
+                    }
+                }
+            } catch (e: SecurityException) {
+                failureReason = "SecurityException"
+                shouldRetry = true
+            } catch (e: FileNotFoundException) {
+                failureReason = "FileNotFoundException"
+                shouldRetry = true
+            } catch (e: IOException) {
+                failureReason = "IOException"
+                shouldRetry = true
+            } catch (t: Throwable) {
+                rejectedImageCount++
+                Log.w(
+                    TAG,
+                    "Clipboard image rejected (${t.javaClass.simpleName}, count=$rejectedImageCount)"
                 )
-            }
-        } catch (e: ClipboardMediaTooLargeException) {
-            rejectedImageCount++
-            Log.w(TAG, "Clipboard image rejected during stream: over limit $maxBytes bytes (count=$rejectedImageCount)")
-            return
-        } catch (t: Throwable) {
-            rejectedImageCount++
-            Log.w(TAG, "Clipboard image rejected during stream: ${t.javaClass.simpleName} (count=$rejectedImageCount)")
-            return
-        } finally {
-            runCatching { measurePfd?.close() }
-        }
-
-        if (actualSizeBytes <= 0L) {
-            rejectedImageCount++
-            Log.w(TAG, "Clipboard image rejected: empty payload (count=$rejectedImageCount)")
-            return
-        }
-
-        // Second PFD opened fresh for synchronous Binder transfer to app process.
-        var transferPfd: ParcelFileDescriptor? = null
-        try {
-            transferPfd = resolver.openFileDescriptor(uri, "r")
-            if (transferPfd == null) {
-                rejectedImageCount++
-                Log.w(TAG, "Clipboard image rejected: transfer openFileDescriptor returned null (count=$rejectedImageCount)")
                 return
+            } finally {
+                runCatching { transferPfd?.close() }
             }
-            targetCallback.onClipboardImageReceived(
-                transferPfd,
-                mimeType,
-                actualSizeBytes,
-                sha256,
-                sourcePackage
-            )
-        } catch (e: RemoteException) {
-            Log.w(TAG, "Image callback IPC failed (${e.javaClass.simpleName}); stopping UserService listener")
-            stopMonitoring()
-        } catch (_: Throwable) {
-            stopMonitoring()
-        } finally {
-            runCatching { transferPfd?.close() }
+
+            if (shouldRetry) {
+                if (attempt < delays.size) {
+                    retryAttemptCount++
+                    val delayMs = delays[attempt]
+                    Log.d(
+                        TAG,
+                        "Retrying clipboard image open (attempt=${attempt + 2}/$maxAttempts, delayMs=$delayMs, reason=$failureReason)"
+                    )
+                    try {
+                        sleepForTesting?.invoke(delayMs) ?: Thread.sleep(delayMs)
+                    } catch (_: InterruptedException) {
+                        return
+                    }
+                } else {
+                    rejectedImageCount++
+                    Log.w(
+                        TAG,
+                        "Clipboard image rejected after retries (reason=$failureReason, count=$rejectedImageCount)"
+                    )
+                    return
+                }
+            }
         }
     }
 
@@ -347,7 +505,15 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
             )
             addMethod.invoke(iClipboard, *args)
 
+            val deathRecipient = IBinder.DeathRecipient {
+                Log.w(TAG, "System IClipboard binder died; re-attaching listener")
+                reattachListenerAfterSystemDeath()
+            }
+            runCatching { clipboardBinder.linkToDeath(deathRecipient, 0) }
+
             systemIClipboard = iClipboard
+            systemClipboardBinder = clipboardBinder
+            systemDeathRecipient = deathRecipient
             systemListenerProxy = proxy
             systemCallingPackage = callingPkg
             systemUserId = userId
@@ -355,6 +521,8 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
         } catch (e: Throwable) {
             Log.d(TAG, "Direct IClipboard attach unavailable (${e.javaClass.simpleName}); checking fallback")
             systemIClipboard = null
+            systemClipboardBinder = null
+            systemDeathRecipient = null
             systemListenerProxy = null
             false
         }
@@ -363,8 +531,15 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
     private fun detachSystemIClipboardListener() {
         val iClipboard = systemIClipboard
         val proxy = systemListenerProxy
+        val binder = systemClipboardBinder
+        val recipient = systemDeathRecipient
         systemIClipboard = null
+        systemClipboardBinder = null
+        systemDeathRecipient = null
         systemListenerProxy = null
+        if (binder != null && recipient != null) {
+            runCatching { binder.unlinkToDeath(recipient, 0) }
+        }
         if (iClipboard == null || proxy == null) return
 
         runCatching {
@@ -433,8 +608,12 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
             val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 ?: return false
             val listener = ClipboardManager.OnPrimaryClipChangedListener {
-                val clip = runCatching { manager.primaryClip }.getOrNull()
-                dispatchClipData(clip)
+                try {
+                    val clip = runCatching { manager.primaryClip }.getOrNull()
+                    dispatchClipData(clip)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Fallback listener dispatch error (${t.javaClass.simpleName})")
+                }
             }
             manager.addPrimaryClipChangedListener(listener)
             fallbackClipboardManager = manager
@@ -525,11 +704,12 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
     }
 
     companion object {
-        private const val TAG = "CLIP_USER_SERVICE"
+        private const val TAG = "CLIPBOARD_MONITOR"
         private const val CLIP_LISTENER_DESCRIPTOR = "android.content.IOnPrimaryClipChangedListener"
         private const val SHELL_PACKAGE_NAME = "com.android.shell"
         private const val ROOT_CALLING_PACKAGE = "android"
         private const val PER_USER_RANGE = 100_000
         private const val DEFAULT_DEVICE_ID = 0
+        private val DEFAULT_RETRY_DELAYS_MS = listOf(250L, 750L)
     }
 }

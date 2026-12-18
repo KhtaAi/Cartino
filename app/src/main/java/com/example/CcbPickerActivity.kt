@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -67,6 +68,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.ClipboardItem
 import com.example.ui.CartinoViewModel
+import com.example.ui.components.deliverClipboardImageToSystemAndScheduleClear
 import com.example.ui.screens.CcbPickerScreen
 import com.example.ui.theme.CartinoTheme
 import com.example.ui.theme.GoldPrimary
@@ -235,6 +237,11 @@ class CcbPickerActivity : FragmentActivity() {
                                                 copyToClipboardFallbackAndFinish(plainText)
                                             }
                                         },
+                                        onCopyImageAndFinish = { imageUri ->
+                                            if (sessionTrigger.intValue == capturedSessionKey) {
+                                                copyImageToClipboardAndFinish(imageUri)
+                                            }
+                                        },
                                         onImageItemUnsupported = {
                                             if (sessionTrigger.intValue == capturedSessionKey) {
                                                 cancelAndFinish()
@@ -291,6 +298,16 @@ class CcbPickerActivity : FragmentActivity() {
         Toast.makeText(
             this,
             "در کلیپ‌بورد کپی شد؛ به‌صورت دستی جای‌گذاری کنید",
+            Toast.LENGTH_SHORT
+        ).show()
+        cancelAndFinish()
+    }
+
+    private fun copyImageToClipboardAndFinish(imageUri: Uri) {
+        deliverClipboardImageToSystemAndScheduleClear(this, imageUri)
+        Toast.makeText(
+            this,
+            "تصویر در کلیپ‌بورد قرار گرفت؛ در فیلد مقصد Paste کنید",
             Toast.LENGTH_SHORT
         ).show()
         cancelAndFinish()

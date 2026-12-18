@@ -321,7 +321,6 @@ class ClipboardMonitorBridgeTest {
                 pfd: ParcelFileDescriptor?,
                 mimeType: String?,
                 sizeBytes: Long,
-                sha256: String?,
                 sourcePackage: String?
             ) = Unit
         }

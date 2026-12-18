@@ -36,6 +36,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.core.app.ActivityOptionsCompat
 import androidx.core.content.FileProvider
@@ -57,6 +58,7 @@ import com.example.util.SecurityManager
 import coil.request.CachePolicy
 import com.example.ui.components.ClipboardImageRequests
 import com.example.ui.components.buildClipboardImageRequest
+import com.example.util.ClipboardAutoClearManager
 import com.example.util.SyncLogger
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -82,7 +84,6 @@ import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowBiometricManager
 import org.robolectric.shadows.ShadowToast
 import java.io.File
-import java.io.RandomAccessFile
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 
@@ -172,6 +173,7 @@ class ClipboardMediaUiTest {
             runCatching { controller.pause().stop().destroy() }
         }
         activeControllers.clear()
+        ClipboardAutoClearManager.cancelPendingClearForTesting()
         ClipboardVaultManager.awaitPendingJobsForTesting()
         CcbPickerActivity.biometricAuthenticateOverride = null
         CcbPickerActivity.decryptItemOverride = null
@@ -248,13 +250,10 @@ class ClipboardMediaUiTest {
     }
 
     @Test
-    fun addItemSheet_imageModeWithoutImage_showsValidationError(): Unit = runBlocking {
-        val registryOwner = FakeOpenDocumentRegistryOwner()
+    fun addItemSheet_isTextOnly_hasOnlyNameContentDirection_andNoImageOrSensitiveControls(): Unit = runBlocking {
         composeTestRule.setContent {
-            CompositionLocalProvider(LocalActivityResultRegistryOwner provides registryOwner) {
-                CartinoTheme {
-                    ClipboardScreen(viewModel = viewModel)
-                }
+            CartinoTheme {
+                ClipboardScreen(viewModel = viewModel)
             }
         }
         composeTestRule.waitForIdle()
@@ -262,31 +261,54 @@ class ClipboardMediaUiTest {
         composeTestRule.onNodeWithTag("clipboard_fab").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("clipboard_fab_new_item").performClick()
-        waitForTag("clipboard_item_mode_switch")
+        waitForTag("clipboard_item_name_input")
 
-        composeTestRule.onNodeWithTag("clipboard_item_mode_text").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("clipboard_item_mode_image").assertIsDisplayed().performClick()
-        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clipboard_item_name_input").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_content_input").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_direction_auto").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_direction_rtl").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_direction_ltr").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_save").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_cancel").assertIsDisplayed()
 
-        composeTestRule.onNodeWithTag("clipboard_item_name_input").performScrollTo().performTextInput("رسید بانکی")
-        composeTestRule.onNodeWithTag("clipboard_item_save").performClick()
-        composeTestRule.waitForIdle()
-
-        composeTestRule.onNodeWithTag("clipboard_item_image_error")
-            .performScrollTo()
-            .assertIsDisplayed()
-            .assertTextContains("لطفاً یک تصویر انتخاب کنید")
-        assertEquals(0, db.clipboardDao().getAllPermanentItemsList().size)
+        // No image mode switch, image picker, image preview, image error, or sensitive switch
+        composeTestRule.onNodeWithTag("clipboard_item_mode_switch").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("clipboard_item_mode_text").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("clipboard_item_mode_image").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("clipboard_item_image_picker").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("clipboard_item_image_preview").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("clipboard_item_image_error").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("clipboard_item_sensitive_switch").assertDoesNotExist()
+        composeTestRule.onNodeWithText("انتخاب تصویر از گالری/فایل").assertDoesNotExist()
+        composeTestRule.onNodeWithText("محرمانه").assertDoesNotExist()
     }
 
     @Test
-    fun addItemSheet_imageModeValidImage_savesToDbWithStorageNameAndIsImageTrue(): Unit = runBlocking {
-        val pngFile = createSamplePngFile("receipt.png")
-        val sourceUri = Uri.fromFile(pngFile)
-        val registryOwner = FakeOpenDocumentRegistryOwner { sourceUri }
+    fun imageItemMenu_forPermanentAndRecent_hidesEdit_andKeepsViewShareSavePermanentAndDelete(): Unit = runBlocking {
+        val permPng = createSamplePngFile("perm_menu.png")
+        val recentPng = createSamplePngFile("recent_menu.png")
+
+        val permItem = ClipboardVaultManager.savePermanentImageFromUri(
+            context = application,
+            uri = Uri.fromFile(permPng),
+            groupId = null,
+            name = "تصویر دائمی منو",
+            isSensitive = false
+        )!!
+        val recentItem = ClipboardVaultManager.recordImageCopy(
+            context = application,
+            uri = Uri.fromFile(recentPng),
+            name = "تصویر اخیر منو",
+            isSensitive = false,
+            respectInAppCapturePref = false
+        )!!
+
+        val controller = Robolectric.buildActivity(FragmentActivity::class.java).setup()
+        activeControllers.add(controller)
+        val hostActivity = controller.get()
 
         composeTestRule.setContent {
-            CompositionLocalProvider(LocalActivityResultRegistryOwner provides registryOwner) {
+            CompositionLocalProvider(LocalContext provides hostActivity) {
                 CartinoTheme {
                     ClipboardScreen(viewModel = viewModel)
                 }
@@ -294,77 +316,145 @@ class ClipboardMediaUiTest {
         }
         composeTestRule.waitForIdle()
 
-        composeTestRule.onNodeWithTag("clipboard_fab").performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("clipboard_fab_new_item").performClick()
-        waitForTag("clipboard_item_mode_image")
-
-        composeTestRule.onNodeWithTag("clipboard_item_mode_image").performScrollTo().performClick()
+        // Permanent image item menu: no Edit; View, Share, Delete exist and Share launches FileProvider chooser
+        waitForTag("clipboard_item_menu_${permItem.id}")
+        composeTestRule.onNodeWithTag("clipboard_item_menu_${permItem.id}").performScrollTo().performClick()
         composeTestRule.waitForIdle()
 
-        composeTestRule.onNodeWithTag("clipboard_item_name_input").performScrollTo().performTextInput("کارت ملی")
-        composeTestRule.onNodeWithTag("clipboard_item_image_picker").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("clipboard_item_edit_${permItem.id}").assertDoesNotExist()
+        composeTestRule.onNodeWithText("ویرایش").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("clipboard_item_view_${permItem.id}").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_share_${permItem.id}").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_delete_${permItem.id}").assertIsDisplayed()
 
-        assertTrue(registryOwner.lastMimeTypes?.toList()?.contains("image/*") == true)
-        waitForTag("clipboard_item_image_preview")
+        composeTestRule.onNodeWithTag("clipboard_item_share_${permItem.id}").performClick()
+        composeTestRule.waitForIdle()
 
+        val deadline = System.currentTimeMillis() + 10_000L
+        var startedIntent: Intent? = null
+        while (System.currentTimeMillis() < deadline && startedIntent == null) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            composeTestRule.waitForIdle()
+            startedIntent = Shadows.shadowOf(hostActivity).nextStartedActivity
+                ?: Shadows.shadowOf(application).nextStartedActivity
+            if (startedIntent == null) Thread.sleep(20)
+        }
+        assertNotNull("Share chooser intent should be launched from menu", startedIntent)
+        assertEquals(Intent.ACTION_CHOOSER, startedIntent!!.action)
+        @Suppress("DEPRECATION")
+        val sendIntent: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            startedIntent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+        } else {
+            startedIntent.getParcelableExtra(Intent.EXTRA_INTENT)
+        }
+        assertNotNull(sendIntent)
+        assertEquals(Intent.ACTION_SEND, sendIntent!!.action)
+        assertTrue(sendIntent.type?.startsWith("image/") == true)
+        assertEquals(
+            "CLIPBOARD_SENTINEL",
+            systemClipboard.primaryClip?.getItemAt(0)?.text?.toString()
+        )
+
+        // Recent image item menu: no Edit; SavePermanent, View, Share, Delete exist and Delete removes item
+        composeTestRule.onNodeWithTag("clipboard_recent_row").performScrollTo().performClick()
+        waitForTag("clipboard_item_menu_${recentItem.id}")
+        composeTestRule.onNodeWithTag("clipboard_item_menu_${recentItem.id}").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("clipboard_item_edit_${recentItem.id}").assertDoesNotExist()
+        composeTestRule.onNodeWithText("ویرایش").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("clipboard_item_save_permanent_${recentItem.id}").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_view_${recentItem.id}").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_share_${recentItem.id}").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_delete_${recentItem.id}").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("clipboard_item_delete_${recentItem.id}").performClick()
+        waitForTagDisappear("clipboard_item_${recentItem.id}")
+        assertNull(db.clipboardDao().getItemById(recentItem.id))
+        assertFalse(ClipboardMediaStorage.exists(application, recentItem.storageName!!))
+    }
+
+    @Test
+    fun imageItemRowClick_opensFullscreenViewer_andNeverOpensEditSheet(): Unit = runBlocking {
+        val pngFile = createSamplePngFile("row_click_viewer.png")
+        val imageItem = ClipboardVaultManager.savePermanentImageFromUri(
+            context = application,
+            uri = Uri.fromFile(pngFile),
+            groupId = null,
+            name = "کلیک تصویر",
+            isSensitive = false
+        )!!
+
+        composeTestRule.setContent {
+            CartinoTheme {
+                ClipboardScreen(viewModel = viewModel)
+            }
+        }
+        waitForTag("clipboard_item_${imageItem.id}")
+
+        composeTestRule.onNodeWithTag("clipboard_item_${imageItem.id}").performScrollTo().performClick()
+        waitForTag("clipboard_image_viewer_dialog")
+
+        composeTestRule.onNodeWithTag("clipboard_image_viewer_dialog").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_name_input").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("clipboard_item_content_input").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("clipboard_item_save").assertDoesNotExist()
+        assertEquals(
+            "CLIPBOARD_SENTINEL",
+            systemClipboard.primaryClip?.getItemAt(0)?.text?.toString()
+        )
+    }
+
+    @Test
+    fun textItemMenu_stillShowsEdit_andTextSheetSavesEdits(): Unit = runBlocking {
+        val textItem = ClipboardVaultManager.savePermanentItem(
+            dao = db.clipboardDao(),
+            content = "TEXT_BEFORE_EDIT",
+            groupId = null,
+            name = "متن قبل ویرایش",
+            direction = ClipboardItem.DIRECTION_AUTO,
+            isSensitive = true
+        )!!
+
+        composeTestRule.setContent {
+            CartinoTheme {
+                ClipboardScreen(viewModel = viewModel)
+            }
+        }
+        waitForTag("clipboard_item_menu_${textItem.id}")
+
+        composeTestRule.onNodeWithTag("clipboard_item_menu_${textItem.id}").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("clipboard_item_view_${textItem.id}").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_edit_${textItem.id}").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_delete_${textItem.id}").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clipboard_item_share_${textItem.id}").assertDoesNotExist()
+
+        composeTestRule.onNodeWithTag("clipboard_item_edit_${textItem.id}").performClick()
+        waitForTag("clipboard_item_name_input")
+
+        composeTestRule.onNodeWithTag("clipboard_item_mode_switch").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("clipboard_item_sensitive_switch").assertDoesNotExist()
+
+        composeTestRule.onNodeWithTag("clipboard_item_name_input").performScrollTo().performTextReplacement("متن ویرایش‌شده")
+        composeTestRule.onNodeWithTag("clipboard_item_content_input").performScrollTo().performTextReplacement("TEXT_AFTER_EDIT")
         composeTestRule.onNodeWithTag("clipboard_item_direction_rtl").performScrollTo().performClick()
-        composeTestRule.onNodeWithTag("clipboard_item_sensitive_switch").performScrollTo().performClick()
-        composeTestRule.waitForIdle()
-
         composeTestRule.onNodeWithTag("clipboard_item_save").performClick()
+
         waitForTagDisappear("clipboard_item_save")
-
-        val savedItems = db.clipboardDao().getAllPermanentItemsList()
-        assertEquals(1, savedItems.size)
-        val saved = savedItems.single()
-        assertTrue(saved.isImage)
-        assertEquals("کارت ملی", saved.name)
-        assertEquals(ClipboardItem.DIRECTION_RTL, saved.direction)
-        assertTrue(saved.isSensitive)
-        assertFalse(saved.storageName.isNullOrBlank())
-        assertTrue(ClipboardMediaStorage.exists(application, saved.storageName!!))
-        assertEquals(pngFile.length(), saved.sizeBytes)
-        assertFalse(saved.isRecent)
-    }
-
-    @Test
-    fun addItemSheet_imageModeOver25Mb_showsSizeLimitErrorAndBlocksSave(): Unit = runBlocking {
-        val largeFile = File(tempSourceDir, "oversize.bin")
-        RandomAccessFile(largeFile, "rw").use { raf ->
-            raf.setLength(ClipboardMediaStorage.MAX_IMAGE_BYTES + 4096L)
-        }
-        val registryOwner = FakeOpenDocumentRegistryOwner { Uri.fromFile(largeFile) }
-
-        composeTestRule.setContent {
-            CompositionLocalProvider(LocalActivityResultRegistryOwner provides registryOwner) {
-                CartinoTheme {
-                    ClipboardScreen(viewModel = viewModel)
-                }
+        composeTestRule.waitUntil(5_000L) {
+            runBlocking {
+                db.clipboardDao().getItemById(textItem.id)?.name == "متن ویرایش‌شده"
             }
         }
-        composeTestRule.waitForIdle()
 
-        composeTestRule.onNodeWithTag("clipboard_fab").performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("clipboard_fab_new_item").performClick()
-        waitForTag("clipboard_item_mode_image")
-
-        composeTestRule.onNodeWithTag("clipboard_item_mode_image").performScrollTo().performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("clipboard_item_name_input").performScrollTo().performTextInput("فایل حجیم")
-        composeTestRule.onNodeWithTag("clipboard_item_image_picker").performScrollTo().performClick()
-
-        waitForTag("clipboard_item_image_error")
-        composeTestRule.onNodeWithTag("clipboard_item_image_error")
-            .performScrollTo()
-            .assertIsDisplayed()
-            .assertTextContains("۲۵ مگابایت", substring = true)
-
-        composeTestRule.onNodeWithTag("clipboard_item_save").performClick()
-        composeTestRule.waitForIdle()
-
-        assertEquals(0, db.clipboardDao().getAllPermanentItemsList().size)
+        val updated = db.clipboardDao().getItemById(textItem.id)!!
+        assertFalse(updated.isImage)
+        assertTrue(updated.isSensitive)
+        assertEquals("متن ویرایش‌شده", updated.name)
+        assertEquals("TEXT_AFTER_EDIT", updated.decrypted().content)
+        assertEquals(ClipboardItem.DIRECTION_RTL, updated.direction)
     }
 
     @Test
@@ -564,13 +654,16 @@ class ClipboardMediaUiTest {
             assertEquals(Activity.RESULT_CANCELED, shadow.resultCode)
             assertNull(shadow.resultIntent?.getStringExtra(Intent.EXTRA_PROCESS_TEXT))
             assertEquals(
-                "این آیتم تصویری است؛ از منوی «نمایش» در خود Cartino برای مشاهده استفاده کنید",
+                "تصویر در کلیپ‌بورد قرار گرفت؛ در فیلد مقصد Paste کنید",
                 ShadowToast.getTextOfLatestToast()
             )
-            assertEquals(
-                "CLIPBOARD_SENTINEL",
-                systemClipboard.primaryClip?.getItemAt(0)?.text?.toString()
-            )
+            val clipUri = systemClipboard.primaryClip?.getItemAt(0)?.uri
+            assertNotNull(clipUri)
+            assertEquals("content", clipUri!!.scheme)
+            assertEquals("${application.packageName}.fileprovider", clipUri.authority)
+            ClipboardAutoClearManager.cancelPendingClearForTesting()
+            File(application.cacheDir, "shared_clipboard_images").deleteRecursively()
+            systemClipboard.setPrimaryClip(ClipData.newPlainText("sentinel", "CLIPBOARD_SENTINEL"))
             controller.pause().stop().destroy()
             activeControllers.remove(controller)
         }

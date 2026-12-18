@@ -2,6 +2,7 @@ package com.example.shizuku
 
 import android.content.ClipData
 import android.net.Uri
+import android.os.Build
 import android.webkit.MimeTypeMap
 import com.example.util.ClipboardMediaTooLargeException
 import java.io.IOException
@@ -55,24 +56,76 @@ object ClipboardMonitorPolicy {
     fun extractMimeType(clipData: ClipData?): String? {
         if (clipData == null || clipData.itemCount <= 0) return null
         val uriMime = inferMimeTypeFromUri(clipData.getItemAt(0)?.uri)
-        val description = clipData.description
-        if (description != null) {
-            val count = description.mimeTypeCount
-            for (i in 0 until count) {
-                val candidate = description.getMimeType(i)?.trim()?.takeIf { it.isNotBlank() } ?: continue
-                if (isSupportedImageMime(candidate)) {
-                    return candidate.lowercase()
-                }
+        val descMime = extractMimeTypeFromDescription(clipData)
+        if (isConcreteImageMime(descMime)) {
+            return descMime
+        }
+        if (uriMime != null && isSupportedImageMime(uriMime)) {
+            return uriMime.lowercase()
+        }
+        return descMime ?: uriMime?.lowercase()
+    }
+
+    /**
+     * Extracts the best MIME type from [ClipData.getDescription] alone:
+     * concrete `image/<subtype>` first, then `image/<wildcard>`, then any non-blank MIME type.
+     */
+    fun extractMimeTypeFromDescription(clipData: ClipData?): String? {
+        val description = clipData?.description ?: return null
+        val count = description.mimeTypeCount
+        var wildcardImage: String? = null
+        var firstNonBlank: String? = null
+        for (i in 0 until count) {
+            val candidate = description.getMimeType(i)?.trim()?.takeIf { it.isNotBlank() }?.lowercase()
+                ?: continue
+            if (isConcreteImageMime(candidate)) {
+                return candidate
             }
-            if (uriMime != null && isSupportedImageMime(uriMime)) {
-                return uriMime.lowercase()
+            if (candidate == "image/*" && wildcardImage == null) {
+                wildcardImage = candidate
             }
-            for (i in 0 until count) {
-                val candidate = description.getMimeType(i)?.trim()?.takeIf { it.isNotBlank() }
-                if (candidate != null) return candidate.lowercase()
+            if (firstNonBlank == null) {
+                firstNonBlank = candidate
             }
         }
-        return uriMime?.lowercase()
+        return wildcardImage ?: firstNonBlank
+    }
+
+    /**
+     * Resolves MIME type using the reliability fallback chain:
+     * 1. Concrete `image/<subtype>` from [ClipData.getDescription].
+     * 2. If missing, non-image, or `image/<wildcard>`, query shell [resolverGetType] for [Uri].
+     * 3. Fall back to [Uri] extension or wildcard `image/<wildcard>` if any source indicated `image/`.
+     */
+    fun resolveImageOrClipMimeType(
+        clipData: ClipData?,
+        resolverGetType: (Uri) -> String?
+    ): String? {
+        if (clipData == null || clipData.itemCount <= 0) return null
+        val descMime = extractMimeTypeFromDescription(clipData)
+        if (isConcreteImageMime(descMime)) {
+            return descMime
+        }
+        val uri = clipData.getItemAt(0)?.uri ?: return descMime
+        val resolverMime = runCatching { resolverGetType(uri) }
+            .getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?.lowercase()
+        if (isConcreteImageMime(resolverMime)) {
+            return resolverMime
+        }
+        val uriExtMime = inferMimeTypeFromUri(uri)?.lowercase()
+        if (isConcreteImageMime(uriExtMime)) {
+            return uriExtMime
+        }
+        if (isSupportedImageMime(descMime)) {
+            return descMime
+        }
+        if (isSupportedImageMime(resolverMime)) {
+            return resolverMime
+        }
+        return descMime ?: resolverMime ?: uriExtMime
     }
 
     /**
@@ -81,6 +134,33 @@ object ClipboardMonitorPolicy {
     fun isSupportedImageMime(mimeType: String?): Boolean {
         val trimmed = mimeType?.trim() ?: return false
         return trimmed.startsWith("image/", ignoreCase = true) && trimmed.length > "image/".length
+    }
+
+    /**
+     * Returns true for concrete `image/<subtype>` MIME types (excluding wildcard `image/<wildcard>`).
+     */
+    fun isConcreteImageMime(mimeType: String?): Boolean {
+        val trimmed = mimeType?.trim()?.lowercase() ?: return false
+        return trimmed.startsWith("image/") &&
+            trimmed.length > "image/".length &&
+            trimmed != "image/*"
+    }
+
+    /**
+     * Builds a metadata-only key for consecutive image clip deduplication without reading bytes.
+     */
+    fun buildImageClipDedupeKey(
+        clipData: ClipData,
+        uri: Uri,
+        mimeType: String,
+        reportedSizeBytes: Long
+    ): String {
+        val timestamp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { clipData.description?.timestamp ?: 0L }.getOrDefault(0L)
+        } else {
+            0L
+        }
+        return "$uri|$mimeType|$reportedSizeBytes|$timestamp"
     }
 
     /**

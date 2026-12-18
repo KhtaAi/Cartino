@@ -1,8 +1,10 @@
 package com.example.ui.screens
 
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -33,6 +36,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -44,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,6 +60,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -64,9 +71,17 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.example.data.model.ClipboardGroup
 import com.example.data.model.ClipboardItem
 import com.example.ui.CartinoViewModel
+import com.example.ui.components.buildClipboardImageRequest
+import com.example.ui.components.cleanupSharedClipboardImageTempFiles
+import com.example.ui.components.createTempShareClipboardImageUri
+import com.example.ui.components.deliverClipboardImageToSystemAndScheduleClear
+import com.example.ui.components.formatClipboardMediaSize
+import com.example.util.ClipboardMediaStorage
+import com.example.util.SyncLogger
 import com.example.util.TextPreprocessor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -85,6 +100,7 @@ fun CcbPickerScreen(
         viewModel.getDecryptedClipboardItemById(itemId)
     },
     onCopyFallbackAndFinish: (String) -> Unit = { _ -> onCancel() },
+    onCopyImageAndFinish: ((Uri) -> Unit)? = null,
     onImageItemUnsupported: () -> Unit = onCancel
 ) {
     val context = LocalContext.current
@@ -156,14 +172,93 @@ fun CcbPickerScreen(
         }
     }
 
+    suspend fun deliverDecryptedImageItem(decryptedImage: ClipboardItem, clickSessionKey: Int) {
+        val appContext = context.applicationContext
+        if (decryptedImage.isSensitive) {
+            withContext(Dispatchers.Main.immediate) {
+                if (sessionKey != clickSessionKey) return@withContext
+                isDecrypting = false
+                Toast.makeText(
+                    context,
+                    "تصویر محرمانه قابل انتقال از این مسیر نیست؛ آن را در خود کارتینو مشاهده کنید",
+                    Toast.LENGTH_SHORT
+                ).show()
+                SyncLogger.log("CLIPBOARD_MEDIA", "انتقال تصویر محرمانه از CCB مسدود شد")
+                onImageItemUnsupported()
+            }
+            return
+        }
+        val uriResult = withContext(Dispatchers.IO) {
+            runCatching {
+                createTempShareClipboardImageUri(appContext, decryptedImage)
+            }
+        }
+        withContext(Dispatchers.Main.immediate) {
+            if (sessionKey != clickSessionKey) {
+                withContext(Dispatchers.IO) {
+                    cleanupSharedClipboardImageTempFiles(appContext)
+                }
+                return@withContext
+            }
+            isDecrypting = false
+            uriResult.onSuccess { uri ->
+                if (onCopyImageAndFinish != null) {
+                    onCopyImageAndFinish(uri)
+                } else {
+                    deliverClipboardImageToSystemAndScheduleClear(appContext, uri)
+                    Toast.makeText(
+                        context,
+                        "تصویر در کلیپ‌بورد قرار گرفت؛ در فیلد مقصد Paste کنید",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    onCancel()
+                }
+            }.onFailure {
+                withContext(Dispatchers.IO) {
+                    cleanupSharedClipboardImageTempFiles(appContext)
+                }
+                SyncLogger.log("CLIPBOARD_MEDIA", "خطا در آماده‌سازی فایل موقت تصویر برای CCB")
+                Toast.makeText(
+                    context,
+                    "خطا در رمزگشایی یا آماده‌سازی تصویر",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
     val handleItemClick: (ClipboardItem) -> Unit = { item ->
         if (item.isImage) {
-            Toast.makeText(
-                context,
-                "این آیتم تصویری است؛ از منوی «نمایش» در خود Cartino برای مشاهده استفاده کنید",
-                Toast.LENGTH_SHORT
-            ).show()
-            onImageItemUnsupported()
+            if (item.isSensitive) {
+                Toast.makeText(
+                    context,
+                    "تصویر محرمانه قابل انتقال از این مسیر نیست؛ آن را در خود کارتینو مشاهده کنید",
+                    Toast.LENGTH_SHORT
+                ).show()
+                SyncLogger.log("CLIPBOARD_MEDIA", "انتقال تصویر محرمانه از CCB مسدود شد")
+                onImageItemUnsupported()
+            } else if (!isDecrypting) {
+                isDecrypting = true
+                val clickSessionKey = sessionKey
+                scope.launch {
+                    val decryptedItem = runCatching {
+                        decryptItem(item.id)
+                    }.getOrNull()
+                    if (decryptedItem == null) {
+                        withContext(Dispatchers.Main.immediate) {
+                            if (sessionKey != clickSessionKey) return@withContext
+                            isDecrypting = false
+                            Toast.makeText(
+                                context,
+                                "خطا در رمزگشایی یا آماده‌سازی تصویر",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        return@launch
+                    }
+                    deliverDecryptedImageItem(decryptedItem, clickSessionKey)
+                }
+            }
         } else if (!isDecrypting) {
             isDecrypting = true
             val clickSessionKey = sessionKey
@@ -171,20 +266,17 @@ fun CcbPickerScreen(
                 val decryptedItem = runCatching {
                     decryptItem(item.id)
                 }.getOrNull()
+                if (decryptedItem?.isImage == true) {
+                    deliverDecryptedImageItem(decryptedItem, clickSessionKey)
+                    return@launch
+                }
                 val plainContent = decryptedItem?.content.orEmpty()
                 withContext(Dispatchers.Main) {
                     if (sessionKey != clickSessionKey) {
                         return@withContext
                     }
                     isDecrypting = false
-                    if (decryptedItem?.isImage == true) {
-                        Toast.makeText(
-                            context,
-                            "این آیتم تصویری است؛ از منوی «نمایش» در خود Cartino برای مشاهده استفاده کنید",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        onImageItemUnsupported()
-                    } else if (plainContent.isEmpty() || plainContent.startsWith("ENC:")) {
+                    if (plainContent.isEmpty() || plainContent.startsWith("ENC:")) {
                         Toast.makeText(
                             context,
                             "خطا در رمزگشایی محتوای آیتم",
@@ -694,6 +786,8 @@ private fun CcbPickerItemRow(
     enabled: Boolean,
     onClick: () -> Unit
 ) {
+    val context = LocalContext.current
+
     val displayTitle = remember(item.name, item.content, item.isSensitive, item.isImage) {
         when {
             item.name.isNotBlank() -> item.name
@@ -705,10 +799,11 @@ private fun CcbPickerItemRow(
         }
     }
 
-    val previewText = remember(item.content, item.isSensitive, item.isImage) {
+    val previewText = remember(item.content, item.isSensitive, item.isImage, item.sizeBytes) {
         when {
             item.isImage && item.isSensitive -> "تصویر محرمانه (نمایش در Cartino)"
-            item.isImage -> "تصویر (نمایش در Cartino)"
+            item.isImage && item.sizeBytes > 0L -> "تصویر • ${formatClipboardMediaSize(item.sizeBytes)}"
+            item.isImage -> "تصویر رمزنگاری‌شده"
             item.isSensitive -> "••••••••"
             else -> item.content.trim()
         }
@@ -739,18 +834,89 @@ private fun CcbPickerItemRow(
                 .padding(horizontal = 14.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f),
-                modifier = Modifier.size(34.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = if (item.isImage) Icons.Default.Image else Icons.Default.ContentCopy,
-                        contentDescription = if (item.isImage) "آیتم تصویر" else "انتخاب آیتم",
-                        tint = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.size(18.dp)
-                    )
+            if (item.isImage) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .testTag("ccb_item_thumbnail_${item.id}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (item.isSensitive) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f))
+                                .testTag("ccb_item_thumbnail_mask_${item.id}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = "تصویر محرمانه قفل‌شده",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    } else {
+                        val storageName = item.storageName
+                        var thumbnailBytes by remember(item.id, storageName, item.updatedAt) {
+                            mutableStateOf<ByteArray?>(null)
+                        }
+                        LaunchedEffect(item.id, storageName, item.updatedAt) {
+                            val loaded = if (!storageName.isNullOrBlank()) {
+                                withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        ClipboardMediaStorage.openDecryptedInputStream(context, storageName).use {
+                                            it.readBytes()
+                                        }
+                                    }.getOrNull()
+                                }
+                            } else null
+                            withContext(Dispatchers.Main.immediate) {
+                                thumbnailBytes = loaded
+                            }
+                        }
+
+                        val fallbackPainter = rememberVectorPainter(Icons.Default.Image)
+                        if (thumbnailBytes != null) {
+                            val imageRequest = remember(thumbnailBytes) {
+                                buildClipboardImageRequest(context, thumbnailBytes)
+                            }
+                            AsyncImage(
+                                model = imageRequest,
+                                contentDescription = displayTitle,
+                                placeholder = fallbackPainter,
+                                error = fallbackPainter,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("ccb_item_thumbnail_image_${item.id}")
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Image,
+                                contentDescription = displayTitle,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f),
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = "انتخاب آیتم",
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
 

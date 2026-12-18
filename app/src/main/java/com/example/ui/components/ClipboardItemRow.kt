@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -61,6 +62,7 @@ import com.example.data.model.ClipboardItem
 import com.example.util.ClipboardMediaStorage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 @Composable
 fun ClipboardItemRow(
@@ -70,6 +72,7 @@ fun ClipboardItemRow(
     onDeleteClick: () -> Unit,
     onSavePermanentClick: (() -> Unit)? = null,
     onViewClick: () -> Unit = {},
+    onShareClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -315,21 +318,40 @@ fun ClipboardItemRow(
                         },
                         modifier = Modifier.testTag("clipboard_item_view_${item.id}")
                     )
-                    DropdownMenuItem(
-                        text = { Text("ویرایش") },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Default.Edit,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        },
-                        onClick = {
-                            isMenuExpanded = false
-                            onEditClick()
-                        },
-                        modifier = Modifier.testTag("clipboard_item_edit_${item.id}")
-                    )
+                    if (item.isImage && onShareClick != null) {
+                        DropdownMenuItem(
+                            text = { Text("اشتراک") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Share,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            },
+                            onClick = {
+                                isMenuExpanded = false
+                                onShareClick()
+                            },
+                            modifier = Modifier.testTag("clipboard_item_share_${item.id}")
+                        )
+                    }
+                    if (!item.isImage) {
+                        DropdownMenuItem(
+                            text = { Text("ویرایش") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            },
+                            onClick = {
+                                isMenuExpanded = false
+                                onEditClick()
+                            },
+                            modifier = Modifier.testTag("clipboard_item_edit_${item.id}")
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("حذف", color = MaterialTheme.colorScheme.error) },
                         leadingIcon = {
@@ -348,6 +370,21 @@ fun ClipboardItemRow(
                     )
                 }
             }
+        }
+    }
+}
+
+internal fun formatClipboardMediaSize(bytes: Long): String {
+    if (bytes <= 0L) return "\u20680 B\u2069"
+    return when {
+        bytes < 1024L -> "\u2068$bytes B\u2069"
+        bytes < 1024L * 1024L -> {
+            val kb = bytes / 1024.0
+            "\u2068${String.format(Locale.US, "%.1f KB", kb)}\u2069"
+        }
+        else -> {
+            val mb = bytes / (1024.0 * 1024.0)
+            "\u2068${String.format(Locale.US, "%.1f MB", mb)}\u2069"
         }
     }
 }

@@ -95,13 +95,17 @@ import com.example.ui.CartinoViewModel
 import com.example.ui.VaultDuplicateAction
 import com.example.ui.VaultDuplicateCandidate
 import com.example.ui.VaultImportReport
+import com.example.ui.components.SecureZoomableImageViewer
 import com.example.ui.components.VaultFileDetailsSheet
 import com.example.ui.components.VaultFileItem
 import com.example.ui.components.VaultGroupItem
+import com.example.util.VaultStorageManager
 import com.example.util.VaultZipExporter
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.InputStream
+import java.util.Locale
 
 @Composable
 fun VaultScreen(
@@ -111,6 +115,7 @@ fun VaultScreen(
     val context = LocalContext.current
     val groups by viewModel.allVaultGroups.collectAsState()
     val files by viewModel.allVaultFiles.collectAsState()
+    val isFlagSecureEnabled by viewModel.isFlagSecureEnabled.collectAsState()
     var searchQuery by remember { mutableStateOf("") }
     var isImporting by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
@@ -122,6 +127,8 @@ fun VaultScreen(
         groups = groups,
         files = files,
         searchQuery = searchQuery,
+        isGlobalFlagSecureEnabled = isFlagSecureEnabled,
+        onOpenDecryptedStream = { file -> viewModel.openVaultFileDecryptedStream(file) },
         onSearchQueryChange = { searchQuery = it },
         onAddOrUpdateGroup = { group -> viewModel.addOrUpdateVaultGroup(group) },
         onDeleteGroupCascade = { group, onSuccess, onError ->
@@ -260,6 +267,8 @@ internal fun VaultScreenContent(
     onDeleteFile: (VaultFile) -> Unit = {},
     onExportFile: (file: VaultFile, targetUri: Uri) -> Unit = { _, _ -> },
     onExportGroupAsZip: (group: VaultGroup, targetUri: Uri, password: CharArray) -> Unit = { _, _, _ -> },
+    isGlobalFlagSecureEnabled: Boolean = false,
+    onOpenDecryptedStream: ((VaultFile) -> InputStream)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -416,7 +425,12 @@ internal fun VaultScreenContent(
     var groupToRename by remember { mutableStateOf<VaultGroup?>(null) }
     var groupToDelete by remember { mutableStateOf<VaultGroup?>(null) }
     var groupForZipExport by remember { mutableStateOf<VaultGroup?>(null) }
+    var selectedImageFileForViewer by remember { mutableStateOf<VaultFile?>(null) }
     var selectedFileForDetails by remember { mutableStateOf<VaultFile?>(null) }
+
+    BackHandler(enabled = selectedImageFileForViewer != null) {
+        selectedImageFileForViewer = null
+    }
 
     val fabIconRotation by animateFloatAsState(
         targetValue = if (isFabExpanded) 45f else 0f,
@@ -754,7 +768,13 @@ internal fun VaultScreenContent(
                             items(displayedFiles, key = { "vault_file_${it.id}" }) { file ->
                                 VaultFileItem(
                                     file = file,
-                                    onFileClick = { selectedFileForDetails = file }
+                                    onFileClick = {
+                                        if (isVaultImageFile(file)) {
+                                            selectedImageFileForViewer = file
+                                        } else {
+                                            selectedFileForDetails = file
+                                        }
+                                    }
                                 )
                             }
                         }
@@ -964,6 +984,32 @@ internal fun VaultScreenContent(
                 TextButton(onClick = { groupToDelete = null }) {
                     Text("انصراف")
                 }
+            }
+        )
+    }
+
+    // Zoomable Image Viewer for Vault Image Files
+    selectedImageFileForViewer?.let { selectedImage ->
+        val latestFile = files.find { it.id == selectedImage.id } ?: selectedImage
+        SecureZoomableImageViewer(
+            sourceKey = "${latestFile.id}_${latestFile.storageName}_${latestFile.updatedAt}",
+            title = latestFile.displayName.ifBlank {
+                latestFile.originalFileName.ifBlank { "تصویر صندوق" }
+            },
+            sizeBytes = latestFile.sizeBytes,
+            mimeType = latestFile.mimeType,
+            isSensitive = false,
+            isGlobalFlagSecureEnabled = isGlobalFlagSecureEnabled,
+            openDecryptedStream = {
+                onOpenDecryptedStream?.invoke(latestFile)
+                    ?: VaultStorageManager.openDecryptedInputStream(context, latestFile.storageName)
+            },
+            testTagPrefix = "vault_image_viewer_",
+            onDismiss = { selectedImageFileForViewer = null },
+            onShare = null,
+            onDetailsClick = {
+                selectedImageFileForViewer = null
+                selectedFileForDetails = latestFile
             }
         )
     }
@@ -1192,6 +1238,10 @@ internal fun VaultScreenContent(
             }
         )
     }
+}
+
+private fun isVaultImageFile(file: VaultFile): Boolean {
+    return file.mimeType.trim().lowercase(Locale.US).startsWith("image/")
 }
 
 internal fun formatVaultImportReportToast(report: VaultImportReport): String {

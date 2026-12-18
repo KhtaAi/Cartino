@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -97,6 +98,8 @@ import com.example.ui.components.AddEditClipboardItemSheet
 import com.example.ui.components.ClipboardGroupItem
 import com.example.ui.components.ClipboardImageViewerDialog
 import com.example.ui.components.ClipboardItemRow
+import com.example.ui.components.cleanupSharedClipboardImageTempFiles
+import com.example.ui.components.createTempShareClipboardImageUri
 import com.example.ui.theme.VazirmatnFontFamily
 import com.example.util.ClipboardAutoClearManager
 import com.example.util.ClipboardCascadeStats
@@ -254,10 +257,14 @@ internal fun ClipboardScreenContent(
     }
 
     val openItemForEdit: (ClipboardItem) -> Unit = { item ->
-        scope.launch {
-            val decrypted = viewModel.getDecryptedClipboardItemById(item.id) ?: item.decrypted()
-            withContext(Dispatchers.Main) {
-                itemToEdit = decrypted
+        if (!item.isImage) {
+            scope.launch {
+                val decrypted = viewModel.getDecryptedClipboardItemById(item.id) ?: item.decrypted()
+                if (!decrypted.isImage) {
+                    withContext(Dispatchers.Main) {
+                        itemToEdit = decrypted
+                    }
+                }
             }
         }
     }
@@ -267,6 +274,53 @@ internal fun ClipboardScreenContent(
             val decrypted = viewModel.getDecryptedClipboardItemById(item.id) ?: item.decrypted()
             withContext(Dispatchers.Main) {
                 itemToView = decrypted
+            }
+        }
+    }
+
+    val shareImageItem: (ClipboardItem) -> Unit = { item ->
+        if (item.isImage) {
+            scope.launch {
+                val shareResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val decrypted = viewModel.getDecryptedClipboardItemById(item.id) ?: item.decrypted()
+                        check(decrypted.isImage)
+                        val displayTitle = decrypted.name.ifBlank {
+                            if (decrypted.isSensitive) "تصویر محرمانه" else "تصویر کلیپ‌بورد"
+                        }
+                        val uri = createTempShareClipboardImageUri(context, decrypted)
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = decrypted.mimeType.takeIf {
+                                it.startsWith("image/", ignoreCase = true)
+                            } ?: "image/*"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            clipData = ClipData.newRawUri(displayTitle, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        Intent.createChooser(sendIntent, "اشتراک‌گذاری از Cartino")
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    shareResult.onSuccess { chooserIntent ->
+                        runCatching {
+                            context.startActivity(chooserIntent)
+                        }.onFailure {
+                            cleanupSharedClipboardImageTempFiles(context)
+                            Toast.makeText(
+                                context,
+                                "برنامه‌ای برای اشتراک‌گذاری تصویر یافت نشد",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }.onFailure { err ->
+                        cleanupSharedClipboardImageTempFiles(context)
+                        Toast.makeText(
+                            context,
+                            err.localizedMessage ?: "خطا در آماده‌سازی تصویر برای اشتراک‌گذاری",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
             }
         }
     }
@@ -346,7 +400,8 @@ internal fun ClipboardScreenContent(
                                     )
                                 },
                                 onSavePermanentClick = { itemToSavePermanent = item },
-                                onViewClick = { openItemForView(item) }
+                                onViewClick = { openItemForView(item) },
+                                onShareClick = if (item.isImage) { { shareImageItem(item) } } else null
                             )
                         }
                     }
@@ -396,7 +451,8 @@ internal fun ClipboardScreenContent(
                                 )
                             },
                             onSavePermanentClick = null,
-                            onViewClick = { openItemForView(item) }
+                            onViewClick = { openItemForView(item) },
+                            onShareClick = if (item.isImage) { { shareImageItem(item) } } else null
                         )
                     }
 
@@ -591,71 +647,35 @@ internal fun ClipboardScreenContent(
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                     }
                 )
-            },
-            onSaveImage = { name, imageUri, direction, isSensitive, onComplete, onError ->
-                if (imageUri == null) {
-                    onError("لطفاً یک تصویر انتخاب کنید")
-                } else {
-                    viewModel.saveClipboardImageFromUri(
-                        uri = imageUri,
-                        groupId = currentGroupId,
-                        name = name,
-                        isSensitive = isSensitive,
-                        direction = direction,
-                        onSuccess = {
-                            onComplete()
-                            showAddItemSheet = false
-                            Toast.makeText(context, "تصویر کلیپ‌بورد ذخیره شد", Toast.LENGTH_SHORT).show()
-                        },
-                        onError = { msg ->
-                            onError(msg)
-                        }
-                    )
-                }
             }
         )
     }
 
     // Edit Existing Item Sheet
     itemToEdit?.let { target ->
-        AddEditClipboardItemSheet(
-            initialItem = target,
-            onDismiss = { itemToEdit = null },
-            onSave = { name, content, direction ->
-                viewModel.saveClipboardItem(
-                    name = name,
-                    content = content,
-                    direction = direction,
-                    isSensitive = target.isSensitive,
-                    groupId = target.groupId,
-                    editingItem = target,
-                    onSuccess = {
-                        itemToEdit = null
-                        Toast.makeText(context, "تغییرات آیتم ذخیره شد", Toast.LENGTH_SHORT).show()
-                    },
-                    onError = { msg ->
-                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                    }
-                )
-            },
-            onSaveImage = { name, newImageUri, direction, isSensitive, onComplete, onError ->
-                viewModel.updateClipboardImageItem(
-                    itemId = target.id,
-                    name = name,
-                    direction = direction,
-                    isSensitive = isSensitive,
-                    newImageUri = newImageUri,
-                    onSuccess = {
-                        onComplete()
-                        itemToEdit = null
-                        Toast.makeText(context, "تغییرات تصویر ذخیره شد", Toast.LENGTH_SHORT).show()
-                    },
-                    onError = { msg ->
-                        onError(msg)
-                    }
-                )
-            }
-        )
+        if (!target.isImage) {
+            AddEditClipboardItemSheet(
+                initialItem = target,
+                onDismiss = { itemToEdit = null },
+                onSave = { name, content, direction ->
+                    viewModel.saveClipboardItem(
+                        name = name,
+                        content = content,
+                        direction = direction,
+                        isSensitive = target.isSensitive,
+                        groupId = target.groupId,
+                        editingItem = target,
+                        onSuccess = {
+                            itemToEdit = null
+                            Toast.makeText(context, "تغییرات آیتم ذخیره شد", Toast.LENGTH_SHORT).show()
+                        },
+                        onError = { msg ->
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                }
+            )
+        }
     }
 
     // Save Recent Item to Permanent Group Picker
