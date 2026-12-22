@@ -425,6 +425,27 @@ class ClipboardMonitorService : Service() {
                 Log.w(TAG, "Trace event callback error isolated (${t.javaClass.simpleName})")
             }
         }
+
+        override fun onImageClipPending(uriString: String?, mimeType: String?) {
+            try {
+                val cleanUri = uriString?.trim().orEmpty()
+                if (cleanUri.isEmpty()) return
+                val parsed = runCatching { Uri.parse(cleanUri) }.getOrNull() ?: return
+                val scheme = parsed.scheme?.lowercase().orEmpty()
+                if (scheme != "content" && scheme != "file") return
+                val cleanMime = mimeType?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "image/*"
+                setPendingImageClip(this@ClipboardMonitorService, cleanUri, cleanMime)
+                val safeAuth = sanitizeDiagnosticAuthority(parsed.authority)
+                val safeMime = sanitizeDiagnosticToken(cleanMime.replace('/', '_'))
+                ClipboardMonitorTrace.record("app.pending.recv auth=$safeAuth mime=$safeMime")
+                SyncLogger.log(
+                    SYNC_LOG_TAG,
+                    "تصویر در انتظار بازیابی در پیش‌زمینه ثبت شد: authority=$safeAuth، mime=$cleanMime"
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "Pending image callback error isolated (${t.javaClass.simpleName})")
+            }
+        }
     }
 
     private fun sanitizeDiagnosticToken(raw: String?): String {
@@ -759,6 +780,13 @@ class ClipboardMonitorService : Service() {
         const val PREF_CLIPBOARD_MONITOR_SCREENSHOTS_ENABLED = "clipboard_monitor_screenshots_enabled"
         const val DEFAULT_CLIPBOARD_MONITOR_SCREENSHOTS_ENABLED = true
         const val PREF_LAST_SCREENSHOT_SCAN_MILLIS = "clipboard_monitor_last_screenshot_scan_ms"
+        const val PREF_PENDING_IMAGE_URI = "clipboard_monitor_pending_image_uri"
+        const val PREF_PENDING_IMAGE_MIME = "clipboard_monitor_pending_image_mime"
+
+        data class PendingImageClip(
+            val uriString: String,
+            val mimeType: String
+        )
 
         private const val REASON_MIME_UNRESOLVED = "mime_unresolved"
         private const val REASON_OPEN_SECURITY = "open_security"
@@ -826,6 +854,34 @@ class ClipboardMonitorService : Service() {
                 .getSharedPreferences(ClipboardVaultManager.PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putLong(PREF_LAST_SCREENSHOT_SCAN_MILLIS, millis)
+                .apply()
+        }
+
+        fun setPendingImageClip(context: Context, uriString: String, mimeType: String) {
+            context.applicationContext
+                .getSharedPreferences(ClipboardVaultManager.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_PENDING_IMAGE_URI, uriString)
+                .putString(PREF_PENDING_IMAGE_MIME, mimeType)
+                .apply()
+        }
+
+        fun getPendingImageClip(context: Context): PendingImageClip? {
+            val prefs = context.applicationContext
+                .getSharedPreferences(ClipboardVaultManager.PREFS_NAME, Context.MODE_PRIVATE)
+            val uriString = prefs.getString(PREF_PENDING_IMAGE_URI, null)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return null
+            val mimeType = prefs.getString(PREF_PENDING_IMAGE_MIME, null)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: "image/*"
+            return PendingImageClip(uriString = uriString, mimeType = mimeType)
+        }
+
+        fun clearPendingImageClip(context: Context) {
+            context.applicationContext
+                .getSharedPreferences(ClipboardVaultManager.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(PREF_PENDING_IMAGE_URI)
+                .remove(PREF_PENDING_IMAGE_MIME)
                 .apply()
         }
 

@@ -22,6 +22,7 @@ import android.webkit.MimeTypeMap
 import androidx.annotation.Keep
 import androidx.annotation.VisibleForTesting
 import com.example.util.ClipboardMediaStorage
+import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.lang.reflect.Method
@@ -235,6 +236,12 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
     @VisibleForTesting
     internal var screenshotUriForTesting: Uri? = null
 
+    @VisibleForTesting
+    internal var screenshotDirsForTesting: List<File>? = null
+
+    @VisibleForTesting
+    internal var allowedFileIoRootsForTesting: List<File>? = null
+
     private fun handleClipChangedFromSystemIClipboard() {
         try {
             val clipData = readPrimaryClipFromSystemIClipboard()
@@ -357,237 +364,212 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
 
     override fun scanScreenshots(sinceMillis: Long): Int {
         val targetCallback = synchronized(stateLock) { callback } ?: return 0
-        val baseUri = screenshotUriForTesting ?: MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        val resolver = resolveEffectiveContentResolver()
-        if (resolver == null) {
-            logImageRejection(
-                reasonCode = REASON_OPEN_IO,
-                exceptionClass = "NullResolver",
-                sourceAuthority = baseUri.authority,
-                mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_NONE
-            )
-            emitTrace("us.scan fail exc=NullResolver sinceMs=$sinceMillis")
-            return 0
-        }
-
+        val dirs = resolveScreenshotDirectories()
         val sinceSeconds = if (sinceMillis > 0L) sinceMillis / 1000L else 0L
-        val projection = buildList {
-            add(MediaStore.Images.Media._ID)
-            add(MediaStore.Images.Media.MIME_TYPE)
-            add(MediaStore.Images.Media.DATE_ADDED)
-            add(MediaStore.Images.Media.DISPLAY_NAME)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                add(MediaStore.Images.Media.RELATIVE_PATH)
-            }
-            add(MediaStore.Images.Media.DATA)
-        }.toTypedArray()
-        val selection = "${MediaStore.Images.Media.DATE_ADDED} > ?"
-        val selectionArgs = arrayOf(sinceSeconds.toString())
-        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} ASC"
         val maxBytes = maxImageBytesForTesting
 
-        var rawRows = 0
+        var totalRows = 0
         var matchedRows = 0
         var emittedCount = 0
         try {
-            resolver.query(baseUri, projection, selection, selectionArgs, sortOrder)?.use { cursor ->
-                val idIdx = cursor.getColumnIndex(MediaStore.Images.Media._ID)
-                val mimeIdx = cursor.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
-                val dateIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
-                val nameIdx = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
-                val relPathIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
-                } else {
-                    -1
+            val candidates = mutableListOf<File>()
+            for (dir in dirs) {
+                val children = runCatching { dir.listFiles() }.getOrNull() ?: continue
+                for (child in children) {
+                    totalRows++
+                    if (!child.isFile) continue
+                    val fileModSec = child.lastModified() / 1000L
+                    if (fileModSec <= sinceSeconds) continue
+                    if (inferImageMimeFromFileName(child.name) == null) continue
+                    candidates.add(child)
                 }
-                val dataIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
+            }
+            candidates.sortBy { it.lastModified() }
+            matchedRows = candidates.size
 
-                while (cursor.moveToNext()) {
-                    rawRows++
-                    synchronized(stateLock) {
-                        if (callback !== targetCallback) return emittedCount
-                    }
-                    val dateAdded = if (dateIdx >= 0 && !cursor.isNull(dateIdx)) cursor.getLong(dateIdx) else -1L
-                    if (dateAdded <= sinceSeconds) continue
-
-                    val relPath = if (relPathIdx >= 0 && !cursor.isNull(relPathIdx)) cursor.getString(relPathIdx) else null
-                    val dataPath = if (dataIdx >= 0 && !cursor.isNull(dataIdx)) cursor.getString(dataIdx) else null
-                    val displayName = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else null
-                    if (!isScreenshotMediaRow(relPath, dataPath, displayName)) continue
-                    matchedRows++
-
-                    if (idIdx < 0 || cursor.isNull(idIdx)) continue
-                    val rowId = cursor.getLong(idIdx)
-                    val itemUri = ContentUris.withAppendedId(baseUri, rowId)
-
-                    val colMime = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) {
-                        cursor.getString(mimeIdx)?.trim()?.lowercase()
-                    } else {
-                        null
-                    }
-                    val (resolvedMime, mimeSource) = resolveScreenshotMime(
-                        columnMime = colMime,
-                        itemUri = itemUri,
-                        displayName = displayName,
-                        resolver = resolver
+            for (file in candidates) {
+                synchronized(stateLock) {
+                    if (callback !== targetCallback) return emittedCount
+                }
+                val fileMime = inferImageMimeFromFileName(file.name) ?: "image/*"
+                val fileSize = runCatching { file.length() }.getOrDefault(-1L)
+                if (fileSize > maxBytes) {
+                    logImageRejection(
+                        reasonCode = REASON_OVERSIZE,
+                        exceptionClass = "none",
+                        sourceAuthority = "fileio",
+                        mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_EXTENSION
                     )
-                    if (!ClipboardMonitorPolicy.isSupportedImageMime(resolvedMime)) {
+                    continue
+                }
+                if (fileSize <= 0L) {
+                    continue
+                }
+                var pfd: ParcelFileDescriptor? = null
+                try {
+                    pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                    val statSize = runCatching { pfd.statSize }.getOrDefault(-1L)
+                    if (statSize > maxBytes) {
                         logImageRejection(
-                            reasonCode = REASON_MIME_UNRESOLVED,
+                            reasonCode = REASON_OVERSIZE,
                             exceptionClass = "none",
-                            sourceAuthority = itemUri.authority,
-                            mimeSource = mimeSource
+                            sourceAuthority = "fileio",
+                            mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_EXTENSION
                         )
                         continue
                     }
-
-                    var pfd: ParcelFileDescriptor? = null
-                    try {
-                        pfd = resolver.openFileDescriptor(itemUri, "r")
-                        if (pfd == null) {
-                            logImageRejection(
-                                reasonCode = REASON_OPEN_IO,
-                                exceptionClass = "NullPfd",
-                                sourceAuthority = itemUri.authority,
-                                mimeSource = mimeSource
-                            )
-                            continue
-                        }
-                        val statSize = runCatching { pfd.statSize }.getOrDefault(-1L)
-                        if (statSize > maxBytes) {
-                            logImageRejection(
-                                reasonCode = REASON_OVERSIZE,
-                                exceptionClass = "none",
-                                sourceAuthority = itemUri.authority,
-                                mimeSource = mimeSource
-                            )
-                            continue
-                        }
-                        targetCallback.onClipboardImageReceived(
-                            pfd,
-                            resolvedMime,
-                            -1L,
-                            SCREENSHOT_SOURCE_PACKAGE
-                        )
-                        emittedCount++
-                        emitTrace("us.scan_open ok auth=${sanitizeAuthority(itemUri.authority)} statBytes=$statSize mimeSrc=$mimeSource")
-                    } catch (e: DeadObjectException) {
-                        Log.w(TAG, "Screenshot callback binder dead (${e.javaClass.simpleName}); stopping UserService listener")
-                        stopMonitoring()
-                        return emittedCount
-                    } catch (e: SecurityException) {
-                        logImageRejection(
-                            reasonCode = REASON_OPEN_SECURITY,
-                            exceptionClass = e.javaClass.simpleName,
-                            sourceAuthority = itemUri.authority,
-                            mimeSource = mimeSource
-                        )
-                        emitTrace("us.scan_open fail exc=${e.javaClass.simpleName} auth=${sanitizeAuthority(itemUri.authority)} mimeSrc=$mimeSource")
-                    } catch (e: FileNotFoundException) {
-                        logImageRejection(
-                            reasonCode = REASON_OPEN_IO,
-                            exceptionClass = e.javaClass.simpleName,
-                            sourceAuthority = itemUri.authority,
-                            mimeSource = mimeSource
-                        )
-                        emitTrace("us.scan_open fail exc=${e.javaClass.simpleName} auth=${sanitizeAuthority(itemUri.authority)} mimeSrc=$mimeSource")
-                    } catch (e: IOException) {
-                        logImageRejection(
-                            reasonCode = REASON_OPEN_IO,
-                            exceptionClass = e.javaClass.simpleName,
-                            sourceAuthority = itemUri.authority,
-                            mimeSource = mimeSource
-                        )
-                        emitTrace("us.scan_open fail exc=${e.javaClass.simpleName} auth=${sanitizeAuthority(itemUri.authority)} mimeSrc=$mimeSource")
-                    } catch (t: Throwable) {
-                        logImageRejection(
-                            reasonCode = REASON_IMPORT_FAIL,
-                            exceptionClass = t.javaClass.simpleName.ifBlank { "Throwable" },
-                            sourceAuthority = itemUri.authority,
-                            mimeSource = mimeSource
-                        )
-                        emitTrace("us.scan_open fail exc=${t.javaClass.simpleName.ifBlank { "Throwable" }} auth=${sanitizeAuthority(itemUri.authority)} mimeSrc=$mimeSource")
-                    } finally {
-                        runCatching { pfd?.close() }
-                    }
+                    targetCallback.onClipboardImageReceived(
+                        pfd,
+                        fileMime,
+                        -1L,
+                        SCREENSHOT_SOURCE_PACKAGE
+                    )
+                    emittedCount++
+                    emitTrace("us.scan.fileio ok dir=${file.parentFile?.name.orEmpty()} statBytes=$statSize mimeSrc=extension")
+                } catch (e: DeadObjectException) {
+                    Log.w(TAG, "Screenshot callback binder dead (${e.javaClass.simpleName}); stopping UserService listener")
+                    stopMonitoring()
+                    return emittedCount
+                } catch (e: SecurityException) {
+                    logImageRejection(
+                        reasonCode = REASON_OPEN_SECURITY,
+                        exceptionClass = e.javaClass.simpleName,
+                        sourceAuthority = "fileio",
+                        mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_EXTENSION
+                    )
+                    emitTrace("us.scan.fileio fail exc=${e.javaClass.simpleName}")
+                } catch (e: FileNotFoundException) {
+                    logImageRejection(
+                        reasonCode = REASON_OPEN_IO,
+                        exceptionClass = e.javaClass.simpleName,
+                        sourceAuthority = "fileio",
+                        mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_EXTENSION
+                    )
+                    emitTrace("us.scan.fileio fail exc=${e.javaClass.simpleName}")
+                } catch (e: IOException) {
+                    logImageRejection(
+                        reasonCode = REASON_OPEN_IO,
+                        exceptionClass = e.javaClass.simpleName,
+                        sourceAuthority = "fileio",
+                        mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_EXTENSION
+                    )
+                    emitTrace("us.scan.fileio fail exc=${e.javaClass.simpleName}")
+                } catch (t: Throwable) {
+                    logImageRejection(
+                        reasonCode = REASON_IMPORT_FAIL,
+                        exceptionClass = t.javaClass.simpleName.ifBlank { "Throwable" },
+                        sourceAuthority = "fileio",
+                        mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_EXTENSION
+                    )
+                    emitTrace("us.scan.fileio fail exc=${t.javaClass.simpleName.ifBlank { "Throwable" }}")
+                } finally {
+                    runCatching { pfd?.close() }
                 }
             }
-        } catch (e: SecurityException) {
-            logImageRejection(
-                reasonCode = REASON_OPEN_SECURITY,
-                exceptionClass = e.javaClass.simpleName,
-                sourceAuthority = baseUri.authority,
-                mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_NONE
-            )
-        } catch (e: IOException) {
-            logImageRejection(
-                reasonCode = REASON_OPEN_IO,
-                exceptionClass = e.javaClass.simpleName,
-                sourceAuthority = baseUri.authority,
-                mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_NONE
-            )
         } catch (t: Throwable) {
             logImageRejection(
                 reasonCode = REASON_IMPORT_FAIL,
                 exceptionClass = t.javaClass.simpleName.ifBlank { "Throwable" },
-                sourceAuthority = baseUri.authority,
+                sourceAuthority = "fileio",
                 mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_NONE
             )
         } finally {
-            emitTrace("us.scan done sinceMs=$sinceMillis sinceSec=$sinceSeconds rows=$rawRows matched=$matchedRows emitted=$emittedCount")
+            emitTrace("us.scan.dir sinceMs=$sinceMillis dirs=${dirs.size} rows=$totalRows matched=$matchedRows emitted=$emittedCount")
         }
         return emittedCount
     }
 
-    private fun resolveScreenshotMime(
-        columnMime: String?,
-        itemUri: Uri,
-        displayName: String?,
-        resolver: ContentResolver
-    ): Pair<String, String> {
-        if (ClipboardMonitorPolicy.isConcreteImageMime(columnMime)) {
-            return columnMime!! to ClipboardMonitorPolicy.MIME_SOURCE_DESCRIPTION
+    private fun resolveScreenshotDirectories(): List<File> {
+        screenshotDirsForTesting?.let { testDirs ->
+            return testDirs.filter { it.exists() && it.isDirectory }
         }
-        val resolverMime = runCatching { resolver.getType(itemUri) }
-            .getOrNull()
-            ?.trim()
-            ?.takeIf { it.isNotBlank() }
-            ?.lowercase()
-        if (ClipboardMonitorPolicy.isConcreteImageMime(resolverMime)) {
-            return resolverMime!! to ClipboardMonitorPolicy.MIME_SOURCE_RESOLVER
+        val seenCanonical = linkedSetOf<String>()
+        val result = mutableListOf<File>()
+        fun addIfValid(dir: File) {
+            if (!dir.exists() || !dir.isDirectory) return
+            val canonical = runCatching { dir.canonicalPath }.getOrNull() ?: return
+            if (seenCanonical.add(canonical)) {
+                result.add(dir)
+            }
         }
-        val ext = displayName
+        val baseRoots = listOf(File("/storage/emulated/0"), File("/sdcard"))
+        val relativeParents = listOf("DCIM", "Pictures")
+        for (root in baseRoots) {
+            for (parentName in relativeParents) {
+                val parent = File(root, parentName)
+                addIfValid(File(parent, "Screenshots"))
+                val extra = runCatching { parent.listFiles() }.getOrNull().orEmpty()
+                for (sub in extra) {
+                    if (sub.isDirectory && sub.name.contains("Screenshots", ignoreCase = true)) {
+                        addIfValid(sub)
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private fun inferImageMimeFromFileName(fileName: String?): String? {
+        val ext = fileName
             ?.substringAfterLast('.', missingDelimiterValue = "")
             ?.lowercase()
             ?.takeIf { it.isNotBlank() }
-        val extMime = ext?.let { e ->
-            runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(e) }
-                .getOrNull()
-                ?.lowercase()
-                ?: when (e) {
-                    "png" -> "image/png"
-                    "jpg", "jpeg" -> "image/jpeg"
-                    "webp" -> "image/webp"
-                    "heic" -> "image/heic"
-                    "heif" -> "image/heif"
-                    "gif" -> "image/gif"
-                    "bmp" -> "image/bmp"
-                    else -> null
+            ?: return null
+        val mapped = runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) }
+            .getOrNull()
+            ?.lowercase()
+        if (mapped != null && ClipboardMonitorPolicy.isConcreteImageMime(mapped)) {
+            return mapped
+        }
+        return when (ext) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            "gif" -> "image/gif"
+            "bmp" -> "image/bmp"
+            else -> null
+        }
+    }
+
+    private fun resolveDataFilePath(resolver: ContentResolver, uri: Uri): String? {
+        val col = MediaStore.MediaColumns.DATA
+        return runCatching {
+            resolver.query(uri, arrayOf(col), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(col)
+                    if (idx >= 0 && !cursor.isNull(idx)) {
+                        cursor.getString(idx)?.trim()?.takeIf { it.isNotEmpty() }
+                    } else {
+                        null
+                    }
+                } else {
+                    null
                 }
+            }
+        }.getOrNull()
+    }
+
+    private fun resolveReadableAllowedLocalFile(rawPath: String?): File? {
+        val path = rawPath?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val candidate = File(path)
+        if (!candidate.exists() || !candidate.isFile || !candidate.canRead()) return null
+        val canonical = runCatching { candidate.canonicalFile }.getOrNull() ?: return null
+        if (!canonical.isFile || !canonical.canRead()) return null
+        val canonicalPath = canonical.path
+        val testRoots = allowedFileIoRootsForTesting
+        val isAllowed = if (testRoots != null) {
+            testRoots.any { root ->
+                val rootPath = runCatching { root.canonicalPath }.getOrNull() ?: return@any false
+                canonicalPath == rootPath || canonicalPath.startsWith("$rootPath/")
+            }
+        } else {
+            canonicalPath.startsWith("/storage/") ||
+                canonicalPath.startsWith("/sdcard/") ||
+                canonicalPath.startsWith("/mnt/user/")
         }
-        if (ClipboardMonitorPolicy.isConcreteImageMime(extMime)) {
-            return extMime!! to ClipboardMonitorPolicy.MIME_SOURCE_EXTENSION
-        }
-        if (ClipboardMonitorPolicy.isSupportedImageMime(columnMime)) {
-            return columnMime!! to ClipboardMonitorPolicy.MIME_SOURCE_FALLBACK
-        }
-        if (ClipboardMonitorPolicy.isSupportedImageMime(resolverMime)) {
-            return resolverMime!! to ClipboardMonitorPolicy.MIME_SOURCE_RESOLVER
-        }
-        if (columnMime != null && columnMime.isNotBlank()) {
-            return columnMime to ClipboardMonitorPolicy.MIME_SOURCE_DESCRIPTION
-        }
-        return "image/*" to ClipboardMonitorPolicy.MIME_SOURCE_FALLBACK
+        return if (isAllowed) canonical else null
     }
 
     @VisibleForTesting
@@ -860,6 +842,63 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                         return
                     }
                 } else {
+                    if (failureReasonCode == REASON_OPEN_SECURITY) {
+                        val dataPath = resolveDataFilePath(resolver, uri)
+                        val localFile = resolveReadableAllowedLocalFile(dataPath)
+                        if (localFile != null) {
+                            var filePfd: ParcelFileDescriptor? = null
+                            try {
+                                filePfd = ParcelFileDescriptor.open(localFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                                val statSize = runCatching { filePfd.statSize }.getOrDefault(-1L)
+                                if (statSize > maxBytes) {
+                                    logImageRejection(
+                                        reasonCode = REASON_OVERSIZE,
+                                        exceptionClass = "none",
+                                        sourceAuthority = uri.authority,
+                                        mimeSource = mimeSource
+                                    )
+                                    emitTrace("us.open fileio skip code=oversize statBytes=$statSize auth=${sanitizeAuthority(uri.authority)}")
+                                    return
+                                }
+                                emitTrace("us.open fileio ok auth=${sanitizeAuthority(uri.authority)} statBytes=$statSize mimeSrc=$mimeSource")
+                                val transferSizeBytes = if (reportedSizeBytes >= 0L) reportedSizeBytes else -1L
+                                targetCallback.onClipboardImageReceived(
+                                    filePfd,
+                                    mimeType,
+                                    transferSizeBytes,
+                                    sourcePackage
+                                )
+                                synchronized(stateLock) {
+                                    if (callback === targetCallback) {
+                                        lastEmittedImageKey = dedupeKey
+                                        lastEmittedText = null
+                                    }
+                                }
+                                return
+                            } catch (e: DeadObjectException) {
+                                Log.w(TAG, "Image callback binder dead (${e.javaClass.simpleName}); stopping UserService listener")
+                                emitTrace("us.open cb_dead exc=${e.javaClass.simpleName}")
+                                stopMonitoring()
+                                return
+                            } catch (t: Throwable) {
+                                emitTrace("us.open fileio fail exc=${t.javaClass.simpleName.ifBlank { "Throwable" }} auth=${sanitizeAuthority(uri.authority)}")
+                            } finally {
+                                runCatching { filePfd?.close() }
+                            }
+                        } else {
+                            emitTrace("us.open fileio fail exc=NoDataFile auth=${sanitizeAuthority(uri.authority)}")
+                        }
+                        runCatching {
+                            targetCallback.onImageClipPending(uri.toString(), mimeType)
+                            emitTrace("us.pending sent auth=${sanitizeAuthority(uri.authority)} mimeSrc=$mimeSource")
+                        }.onFailure { t ->
+                            if (t is DeadObjectException) {
+                                stopMonitoring()
+                                return
+                            }
+                            emitTrace("us.pending fail exc=${t.javaClass.simpleName.ifBlank { "Throwable" }}")
+                        }
+                    }
                     logImageRejection(
                         reasonCode = failureReasonCode,
                         exceptionClass = failureExceptionClass,

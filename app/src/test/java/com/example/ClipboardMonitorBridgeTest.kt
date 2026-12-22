@@ -331,6 +331,7 @@ class ClipboardMonitorBridgeTest {
                 mimeSource: String?
             ) = Unit
             override fun onTraceEvent(line: String?) = Unit
+            override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
         }
         val callbackField = ClipboardMonitorUserService::class.java.getDeclaredField("callback")
         callbackField.isAccessible = true

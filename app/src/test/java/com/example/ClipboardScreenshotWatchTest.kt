@@ -22,6 +22,7 @@ import com.example.shizuku.ClipboardMonitorUserService
 import com.example.shizuku.IClipboardMonitorCallback
 import com.example.util.ClipboardMediaStorage
 import com.example.util.ClipboardMonitorService
+import com.example.util.ClipboardMonitorTrace
 import com.example.util.ClipboardVaultManager
 import com.example.util.SecurityManager
 import com.example.util.ShizukuHelper
@@ -191,6 +192,10 @@ class ClipboardScreenshotWatchTest {
                 override fun onTraceEvent(line: String?) {
                     callback.onTraceEvent(line)
                 }
+
+                override fun onImageClipPending(uriString: String?, mimeType: String?) {
+                    callback.onImageClipPending(uriString, mimeType)
+                }
             }
             val field = ClipboardMonitorUserService::class.java.getDeclaredField("callback")
             field.isAccessible = true
@@ -282,74 +287,56 @@ class ClipboardScreenshotWatchTest {
 
     @Test
     fun scanScreenshots_returnsOnlyNewScreenshotRows_andRejectsOldAndNonScreenshots() {
-        val authority = "com.example.test.mediastore.filter"
-        val collectionUri = Uri.parse("content://$authority/images/media")
-        val provider = Robolectric.buildContentProvider(FakeMediaStoreProvider::class.java)
-            .create(authority)
-            .get()
+        ClipboardMonitorTrace.clear()
+        val screenshotsDir = File(tempDir, "DCIM/Screenshots").apply { mkdirs() }
+        val otherDir = File(tempDir, "DCIM/Camera").apply { mkdirs() }
 
-        val relBytes = Random(1).nextBytes(1024)
-        val dataBytes = Random(2).nextBytes(1024)
-        val nameBytes = Random(3).nextBytes(1024)
+        val pngBytes = Random(1).nextBytes(1024)
+        val webpBytes = Random(2).nextBytes(1024)
+        val jpgBytes = Random(3).nextBytes(1024)
 
-        provider.rows.addAll(
-            listOf(
-                // Old screenshot -> rejected
-                MediaRow(
-                    id = 1L,
-                    file = File(tempDir, "old.png").apply { writeBytes(Random(10).nextBytes(512)) },
-                    mimeType = "image/png",
-                    dateAddedSeconds = 90L,
-                    displayName = "Screenshot_old.png",
-                    relativePath = "Pictures/Screenshots/",
-                    dataPath = "/storage/emulated/0/Pictures/Screenshots/old.png"
-                ),
-                // New camera photo -> rejected
-                MediaRow(
-                    id = 2L,
-                    file = File(tempDir, "camera.jpg").apply { writeBytes(Random(11).nextBytes(512)) },
-                    mimeType = "image/jpeg",
-                    dateAddedSeconds = 120L,
-                    displayName = "IMG_20261222.jpg",
-                    relativePath = "DCIM/Camera/",
-                    dataPath = "/storage/emulated/0/DCIM/Camera/IMG_20261222.jpg"
-                ),
-                // New screenshot via RELATIVE_PATH -> accepted
-                MediaRow(
-                    id = 3L,
-                    file = File(tempDir, "s_rel.png").apply { writeBytes(relBytes) },
-                    mimeType = "image/png",
-                    dateAddedSeconds = 110L,
-                    displayName = "cap_1.png",
-                    relativePath = "Pictures/Screenshots/",
-                    dataPath = null
-                ),
-                // New screenshot via DATA -> accepted
-                MediaRow(
-                    id = 4L,
-                    file = File(tempDir, "s_data.webp").apply { writeBytes(dataBytes) },
-                    mimeType = "image/webp",
-                    dateAddedSeconds = 115L,
-                    displayName = "cap_2.webp",
-                    relativePath = null,
-                    dataPath = "/storage/emulated/0/Screenshots/cap_2.webp"
-                ),
-                // New screenshot via DISPLAY_NAME prefix -> accepted
-                MediaRow(
-                    id = 5L,
-                    file = File(tempDir, "s_name.jpg").apply { writeBytes(nameBytes) },
-                    mimeType = "image/jpeg",
-                    dateAddedSeconds = 118L,
-                    displayName = "Screenshot_20261222.jpg",
-                    relativePath = "Pictures/",
-                    dataPath = null
-                )
-            )
-        )
+        // Old screenshot -> rejected
+        File(screenshotsDir, "Screenshot_old_secret.png").apply {
+            writeBytes(Random(10).nextBytes(512))
+            setLastModified(90_000L)
+        }
+        // New non-image file in Screenshots -> rejected
+        File(screenshotsDir, "notes_secret.txt").apply {
+            writeBytes("not an image".toByteArray())
+            setLastModified(112_000L)
+        }
+        // Zero-byte image file -> rejected
+        File(screenshotsDir, "empty.png").apply {
+            writeBytes(ByteArray(0))
+            setLastModified(113_000L)
+        }
+        // New camera photo outside Screenshots dir -> rejected
+        File(otherDir, "IMG_20261222.jpg").apply {
+            writeBytes(Random(11).nextBytes(512))
+            setLastModified(120_000L)
+        }
+        // Accepted new screenshots sorted ascending by lastModified
+        val pngName = "secret_cap_1.png"
+        File(screenshotsDir, pngName).apply {
+            writeBytes(pngBytes)
+            setLastModified(110_000L)
+        }
+        val webpName = "secret_cap_2.webp"
+        File(screenshotsDir, webpName).apply {
+            writeBytes(webpBytes)
+            setLastModified(115_000L)
+        }
+        val jpgName = "Screenshot_20261222_secret.jpg"
+        File(screenshotsDir, jpgName).apply {
+            writeBytes(jpgBytes)
+            setLastModified(118_000L)
+        }
 
         val captured = mutableListOf<Triple<ByteArray, Long, String?>>()
+        val capturedMimes = mutableListOf<String?>()
+        val traceLines = mutableListOf<String>()
         val userService = ClipboardMonitorUserService(application).apply {
-            screenshotUriForTesting = collectionUri
+            screenshotDirsForTesting = listOf(screenshotsDir)
         }
         val field = ClipboardMonitorUserService::class.java.getDeclaredField("callback")
         field.isAccessible = true
@@ -370,6 +357,7 @@ class ClipboardScreenshotWatchTest {
                             sourcePackage
                         )
                     )
+                    capturedMimes.add(mimeType)
                 }
 
                 override fun onDiagnosticEvent(
@@ -378,7 +366,10 @@ class ClipboardScreenshotWatchTest {
                     authority: String?,
                     mimeSource: String?
                 ) = Unit
-                override fun onTraceEvent(line: String?) = Unit
+                override fun onTraceEvent(line: String?) {
+                    if (line != null) traceLines.add(line)
+                }
+                override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
             }
         )
 
@@ -386,15 +377,24 @@ class ClipboardScreenshotWatchTest {
 
         assertEquals(3, emitted)
         assertEquals(3, captured.size)
-        assertArrayEquals(relBytes, captured[0].first)
-        assertArrayEquals(dataBytes, captured[1].first)
-        assertArrayEquals(nameBytes, captured[2].first)
+        assertArrayEquals(pngBytes, captured[0].first)
+        assertArrayEquals(webpBytes, captured[1].first)
+        assertArrayEquals(jpgBytes, captured[2].first)
+        assertEquals(listOf("image/png", "image/webp", "image/jpeg"), capturedMimes)
         assertTrue(captured.all { it.second == -1L && it.third == "screenshot" })
-        assertTrue(provider.openedPfds.all { it.closed })
+
+        val joinedTrace = traceLines.joinToString("\n")
+        assertTrue("Expected us.scan.dir in trace:\n$joinedTrace", joinedTrace.contains("us.scan.dir"))
+        assertTrue("Expected us.scan.fileio ok in trace:\n$joinedTrace", joinedTrace.contains("us.scan.fileio ok dir=Screenshots"))
+        assertFalse(joinedTrace.contains(pngName))
+        assertFalse(joinedTrace.contains(webpName))
+        assertFalse(joinedTrace.contains(jpgName))
+        assertFalse(joinedTrace.contains(screenshotsDir.absolutePath))
     }
 
     @Test
     fun contentObserverOnChange_triggersScanScreenshots_recordsImage_andAdvancesSinceMillis(): Unit = runBlocking {
+        ClipboardMonitorTrace.clear()
         installFakeShizukuBackend(ready = true)
         ClipboardMonitorService.setMonitorEnabled(application, true)
         ClipboardMonitorService.setScreenshotWatchEnabled(application, true)
@@ -402,12 +402,10 @@ class ClipboardScreenshotWatchTest {
 
         val authority = "com.example.test.mediastore.observer"
         val collectionUri = Uri.parse("content://$authority/images/media")
-        val provider = Robolectric.buildContentProvider(FakeMediaStoreProvider::class.java)
-            .create(authority)
-            .get()
+        val screenshotsDir = File(tempDir, "Pictures/Screenshots").apply { mkdirs() }
 
         val userService = ClipboardMonitorUserService(application).apply {
-            screenshotUriForTesting = collectionUri
+            screenshotDirsForTesting = listOf(screenshotsDir)
         }
         val bridge = UserServiceBridge(userService, tempDir)
         ClipboardMonitorService.bridgeFactoryForTesting = { bridge }
@@ -425,19 +423,13 @@ class ClipboardScreenshotWatchTest {
         assertEquals(listOf(100_000L), bridge.scanCallsSinceMillis)
         assertEquals(105_000L, ClipboardMonitorService.getLastScreenshotScanMillis(application))
 
-        // Add a new screenshot after start scan and fire ContentObserver.onChange
+        // Add a new screenshot file after start scan and fire ContentObserver.onChange
         val shotBytes = Random(2026).nextBytes(4096)
-        provider.rows.add(
-            MediaRow(
-                id = 99L,
-                file = File(tempDir, "Screenshot_new.png").apply { writeBytes(shotBytes) },
-                mimeType = "image/png",
-                dateAddedSeconds = 106L,
-                displayName = "Screenshot_new.png",
-                relativePath = "Pictures/Screenshots/",
-                dataPath = null
-            )
-        )
+        val shotFileName = "Screenshot_new_private.png"
+        File(screenshotsDir, shotFileName).apply {
+            writeBytes(shotBytes)
+            setLastModified(106_000L)
+        }
         nowMillis = 108_000L
         service.screenshotObserverForTesting?.onChange(false, ContentUris.withAppendedId(collectionUri, 99L))
         ShadowLooper.idleMainLooper()
@@ -460,7 +452,11 @@ class ClipboardScreenshotWatchTest {
             it.readBytes()
         }
         assertArrayEquals(shotBytes, decrypted)
-        assertTrue(provider.openedPfds.all { it.closed })
+
+        val traceDump = ClipboardMonitorTrace.dump()
+        assertTrue("Expected us.scan.dir in trace:\n$traceDump", traceDump.contains("us.scan.dir"))
+        assertFalse(traceDump.contains(shotFileName))
+        assertFalse(traceDump.contains(screenshotsDir.absolutePath))
 
         controller.destroy()
         assertFalse(service.isScreenshotObserverRegistered)
@@ -606,6 +602,73 @@ class ClipboardScreenshotWatchTest {
         assertTrue(updatedLogs.contains("code=open_io"))
         assertTrue(updatedLogs.contains("authority=none"))
         assertFalse(updatedLogs.contains("secret.png"))
+
+        controller.destroy()
+    }
+
+    @Test
+    fun pendingImageClip_importedOnForegroundResumeAndCleared_andKeptOnSecurityException(): Unit = runBlocking {
+        ClipboardMonitorTrace.clear()
+        installFakeShizukuBackend(ready = true)
+        ClipboardMonitorService.setMonitorEnabled(application, true)
+        ClipboardMonitorService.setScreenshotWatchEnabled(application, false)
+        // Even if read-on-open toggle is OFF, pending clip should still be imported on resume
+        ClipboardVaultManager.setReadSystemClipboardOnOpenEnabled(application, false)
+
+        val authority = "com.example.test.pending.provider"
+        val provider = Robolectric.buildContentProvider(FakeMediaStoreProvider::class.java)
+            .create(authority)
+            .get()
+
+        val secretFileName = "secret_web_copy_88.png"
+        val pendingUri = Uri.parse("content://$authority/private/$secretFileName")
+        val imgBytes = Random(2027).nextBytes(3072)
+        val imgFile = File(tempDir, secretFileName).apply { writeBytes(imgBytes) }
+
+        val userService = ClipboardMonitorUserService(application)
+        val bridge = UserServiceBridge(userService, tempDir)
+        ClipboardMonitorService.bridgeFactoryForTesting = { bridge }
+
+        val controller = Robolectric.buildService(ClipboardMonitorService::class.java).create()
+        controller.get().onStartCommand(Intent(application, ClipboardMonitorService::class.java), 0, 1)
+
+        // UserService notifies app of pending FileProvider clip
+        bridge.callback!!.onImageClipPending(pendingUri.toString(), "image/png")
+        val savedPending = ClipboardMonitorService.getPendingImageClip(application)
+        assertEquals(pendingUri.toString(), savedPending?.uriString)
+        assertEquals("image/png", savedPending?.mimeType)
+
+        // 1) Foreground resume hits SecurityException -> pending MUST be kept
+        provider.clipEntries[pendingUri.toString()] = imgFile to SecurityException("not yet granted")
+        systemClipboard.setPrimaryClip(ClipData(ClipDescription("web", arrayOf("image/png")), ClipData.Item(pendingUri)))
+        ClipboardVaultManager.onAppResumedUnlockedForImage(application, nowMillis = 200_000L).join()
+
+        assertEquals(0, db.clipboardDao().countRecentItems())
+        assertEquals(pendingUri.toString(), ClipboardMonitorService.getPendingImageClip(application)?.uriString)
+
+        // 2) Next foreground resume succeeds -> imports exact bytes and clears pending
+        provider.clipEntries[pendingUri.toString()] = imgFile to null
+        ClipboardVaultManager.onAppResumedUnlockedForImage(application, nowMillis = 205_000L).join()
+
+        assertEquals(null, ClipboardMonitorService.getPendingImageClip(application))
+        val recents = ClipboardVaultManager.observeRecentItems(application).first()
+        assertEquals(1, recents.size)
+        val stored = recents.single()
+        assertTrue(stored.isImage)
+        assertEquals("image/png", stored.mimeType)
+        val decrypted = ClipboardMediaStorage.openDecryptedInputStream(application, stored.storageName!!).use {
+            it.readBytes()
+        }
+        assertArrayEquals(imgBytes, decrypted)
+        assertTrue(provider.openedPfds.all { it.closed })
+
+        val dump = ClipboardMonitorTrace.dump()
+        assertTrue("Expected app.pending.recv in trace:\n$dump", dump.contains("app.pending.recv auth=$authority"))
+        assertTrue("Expected app.foreground.import fail in trace:\n$dump", dump.contains("app.foreground.import fail"))
+        assertTrue("Expected exc=SecurityException in trace:\n$dump", dump.contains("exc=SecurityException"))
+        assertTrue("Expected app.foreground.import ok in trace:\n$dump", dump.contains("app.foreground.import ok"))
+        assertFalse(dump.contains(secretFileName))
+        assertFalse(dump.contains("/private/"))
 
         controller.destroy()
     }

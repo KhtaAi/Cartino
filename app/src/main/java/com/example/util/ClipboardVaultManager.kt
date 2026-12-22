@@ -4,6 +4,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.webkit.MimeTypeMap
 import com.example.data.local.CartinoDatabase
 import com.example.data.local.ClipboardDao
@@ -21,6 +22,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.FileInputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
@@ -635,7 +637,8 @@ object ClipboardVaultManager {
         nowMillis: Long = System.currentTimeMillis()
     ): Job {
         val appContext = context.applicationContext
-        val shouldReadSystem = shouldReadSystemClipboardOnOpen(appContext)
+        val pending = ClipboardMonitorService.getPendingImageClip(appContext)
+        val shouldReadSystem = shouldReadSystemClipboardOnOpen(appContext) || pending != null
         val clipData = if (shouldReadSystem) {
             runCatching {
                 val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -644,9 +647,14 @@ object ClipboardVaultManager {
         } else {
             null
         }
-        val imageUri = clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
-        val resolvedMime = if (imageUri != null) {
-            val resolverMime = runCatching { appContext.contentResolver.getType(imageUri) }.getOrNull()
+        val clipImageIndex = ClipboardMonitorPolicy.chooseImageItemIndex(clipData)
+        val clipUri = if (clipData != null && clipImageIndex >= 0 && clipImageIndex < clipData.itemCount) {
+            clipData.getItemAt(clipImageIndex)?.uri
+        } else {
+            null
+        }
+        val clipMime = if (clipUri != null) {
+            val resolverMime = runCatching { appContext.contentResolver.getType(clipUri) }.getOrNull()
             val policyMime = ClipboardMonitorPolicy.extractMimeType(clipData)
             when {
                 ClipboardMonitorPolicy.isSupportedImageMime(resolverMime) -> resolverMime!!.trim().lowercase()
@@ -657,17 +665,94 @@ object ClipboardVaultManager {
             null
         }
 
+        val pendingUri = pending?.let { runCatching { Uri.parse(it.uriString) }.getOrNull() }
+        val targetUri: Uri?
+        val targetMime: String?
+        val usingPending: Boolean
+        when {
+            pending != null && clipUri != null && clipUri.toString() == pending.uriString -> {
+                targetUri = clipUri
+                targetMime = clipMime ?: pending.mimeType
+                usingPending = true
+            }
+            clipUri != null && clipMime != null -> {
+                targetUri = clipUri
+                targetMime = clipMime
+                usingPending = pending != null
+            }
+            pendingUri != null -> {
+                targetUri = pendingUri
+                targetMime = pending.mimeType
+                usingPending = true
+            }
+            else -> {
+                targetUri = null
+                targetMime = null
+                usingPending = false
+            }
+        }
+
         return launchTrackedIo {
-            if (imageUri != null && resolvedMime != null) {
-                runCatching {
-                    recordImageCopy(
-                        context = appContext,
-                        uri = imageUri,
-                        name = "",
-                        isSensitive = false,
-                        respectInAppCapturePref = false,
-                        nowMillis = nowMillis
+            if (targetUri != null && targetMime != null) {
+                val safeAuth = targetUri.authority?.takeIf { !it.contains('/') && !it.contains('\\') } ?: "none"
+                var pfd: ParcelFileDescriptor? = null
+                var stream: FileInputStream? = null
+                try {
+                    pfd = appContext.contentResolver.openFileDescriptor(targetUri, "r")
+                    if (pfd != null) {
+                        stream = FileInputStream(pfd.fileDescriptor)
+                        val resolvedMime = resolveImageMimeType(targetMime, targetUri)
+                        val imported = ClipboardMediaStorage.importFromStream(
+                            context = appContext,
+                            inputStream = stream,
+                            mimeType = resolvedMime,
+                            sizeBytes = -1L,
+                            maxImageBytes = ClipboardMediaStorage.MAX_IMAGE_BYTES
+                        )
+                        if (imported.sizeBytes > 0L) {
+                            recordPreImportedImageCopy(
+                                context = appContext,
+                                storageName = imported.storageName,
+                                mimeType = resolvedMime,
+                                sizeBytes = imported.sizeBytes,
+                                sha256 = imported.sha256,
+                                name = "",
+                                isSensitive = false,
+                                respectInAppCapturePref = false,
+                                nowMillis = nowMillis
+                            )
+                            if (usingPending) {
+                                ClipboardMonitorService.clearPendingImageClip(appContext)
+                            }
+                            ClipboardMonitorTrace.record(
+                                "app.foreground.import ok auth=$safeAuth bytes=${imported.sizeBytes} mime=$resolvedMime sha=${imported.sha256.take(8)}"
+                            )
+                        } else {
+                            runCatching { ClipboardMediaStorage.delete(appContext, imported.storageName) }
+                            if (usingPending) {
+                                ClipboardMonitorService.clearPendingImageClip(appContext)
+                            }
+                            ClipboardMonitorTrace.record("app.foreground.import fail exc=EmptyFile auth=$safeAuth")
+                        }
+                    } else {
+                        if (usingPending) {
+                            ClipboardMonitorService.clearPendingImageClip(appContext)
+                        }
+                        ClipboardMonitorTrace.record("app.foreground.import fail exc=NullPfd auth=$safeAuth")
+                    }
+                } catch (_: SecurityException) {
+                    // Keep pending URI so the next foreground resume can retry with grant.
+                    ClipboardMonitorTrace.record("app.foreground.import fail exc=SecurityException auth=$safeAuth")
+                } catch (t: Throwable) {
+                    if (usingPending) {
+                        ClipboardMonitorService.clearPendingImageClip(appContext)
+                    }
+                    ClipboardMonitorTrace.record(
+                        "app.foreground.import fail exc=${t.javaClass.simpleName.ifBlank { "Throwable" }} auth=$safeAuth"
                     )
+                } finally {
+                    runCatching { stream?.close() }
+                    runCatching { pfd?.close() }
                 }
             }
             sweepExpiredRecent(

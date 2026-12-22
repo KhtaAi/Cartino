@@ -14,6 +14,7 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.CartinoDatabase
@@ -22,6 +23,7 @@ import com.example.shizuku.ClipboardMonitorUserService
 import com.example.shizuku.IClipboardMonitorCallback
 import com.example.util.ClipboardMediaStorage
 import com.example.util.ClipboardMonitorService
+import com.example.util.ClipboardMonitorTrace
 import com.example.util.ClipboardVaultManager
 import com.example.util.SecurityManager
 import com.example.util.ShizukuHelper
@@ -91,7 +93,8 @@ class ClipboardMonitorImageReliabilityTest {
         val file: File,
         val mimeType: String?,
         val reportedSize: Long?,
-        val scriptedOpenFailures: ArrayDeque<Throwable> = ArrayDeque()
+        val scriptedOpenFailures: ArrayDeque<Throwable> = ArrayDeque(),
+        val dataPath: String? = null
     )
 
     private class ReliableTestContentProvider : ContentProvider() {
@@ -111,8 +114,14 @@ class ClipboardMonitorImageReliabilityTest {
             sortOrder: String?
         ): Cursor? {
             val entry = entries[uri.toString()] ?: return null
-            val cursor = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE))
-            cursor.addRow(arrayOf(entry.file.name, entry.reportedSize))
+            val cursor = MatrixCursor(
+                arrayOf(
+                    OpenableColumns.DISPLAY_NAME,
+                    OpenableColumns.SIZE,
+                    MediaStore.MediaColumns.DATA
+                )
+            )
+            cursor.addRow(arrayOf(entry.file.name, entry.reportedSize, entry.dataPath))
             return cursor
         }
 
@@ -274,6 +283,7 @@ class ClipboardMonitorImageReliabilityTest {
                     mimeSource: String?
                 ) = Unit
                 override fun onTraceEvent(line: String?) = Unit
+                override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
             }
         )
 
@@ -348,6 +358,7 @@ class ClipboardMonitorImageReliabilityTest {
                     mimeSource: String?
                 ) = Unit
                 override fun onTraceEvent(line: String?) = Unit
+                override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
             }
         )
 
@@ -414,6 +425,7 @@ class ClipboardMonitorImageReliabilityTest {
                     mimeSource: String?
                 ) = Unit
                 override fun onTraceEvent(line: String?) = Unit
+                override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
             }
         )
 
@@ -545,6 +557,7 @@ class ClipboardMonitorImageReliabilityTest {
                     mimeSource: String?
                 ) = Unit
                 override fun onTraceEvent(line: String?) = Unit
+                override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
             }
         )
 
@@ -617,6 +630,7 @@ class ClipboardMonitorImageReliabilityTest {
                     mimeSource: String?
                 ) = Unit
                 override fun onTraceEvent(line: String?) = Unit
+                override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
             }
         )
 
@@ -702,6 +716,7 @@ class ClipboardMonitorImageReliabilityTest {
                 mimeSource: String?
             ) = Unit
             override fun onTraceEvent(line: String?) = Unit
+            override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
         }
 
         // Initial startMonitoring must perform compensatory read for the existing image clip
@@ -768,6 +783,7 @@ class ClipboardMonitorImageReliabilityTest {
                     mimeSource: String?
                 ) = Unit
                 override fun onTraceEvent(line: String?) = Unit
+                override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
             }
         )
 
@@ -897,6 +913,7 @@ class ClipboardMonitorImageReliabilityTest {
                 mimeSource: String?
             ) = Unit
             override fun onTraceEvent(line: String?) = Unit
+            override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
         }
 
         // Part A: resolverFactoryForTesting seam asserts callingPackage == com.android.shell
@@ -1004,6 +1021,7 @@ class ClipboardMonitorImageReliabilityTest {
                 mimeSource: String?
             ) = Unit
             override fun onTraceEvent(line: String?) = Unit
+            override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
         }
 
         // Event path
@@ -1101,6 +1119,7 @@ class ClipboardMonitorImageReliabilityTest {
                 }
 
                 override fun onTraceEvent(line: String?) = Unit
+                override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
             }
         )
 
@@ -1175,6 +1194,7 @@ class ClipboardMonitorImageReliabilityTest {
                 }
 
                 override fun onTraceEvent(line: String?) = Unit
+                override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
             }
         )
 
@@ -1194,6 +1214,193 @@ class ClipboardMonitorImageReliabilityTest {
         assertTrue(logs.contains("authority=$authority"))
         assertFalse(logs.contains(secretDocName))
         assertFalse(logs.contains("/docs/"))
+    }
+
+    @Test
+    fun securityExceptionWithDataColumn_fallsBackToReadOnlyFileIo_andSendsPfd() {
+        ClipboardMonitorTrace.clear()
+        val authority = "com.example.test.clipmedia.e1fileio"
+        val provider = Robolectric.buildContentProvider(ReliableTestContentProvider::class.java)
+            .create(authority)
+            .get()
+
+        val secretFileName = "secret_gallery_file_io.jpg"
+        val realFile = File(tempSourceDir, secretFileName)
+        val payload = Random(3101).nextBytes(4096)
+        realFile.writeBytes(payload)
+
+        val uri = Uri.parse("content://$authority/media/$secretFileName")
+        provider.entries[uri.toString()] = ProviderEntry(
+            file = realFile,
+            mimeType = "image/jpeg",
+            reportedSize = payload.size.toLong(),
+            scriptedOpenFailures = ArrayDeque(
+                listOf(
+                    SecurityException("shell denied 1"),
+                    SecurityException("shell denied 2")
+                )
+            ),
+            dataPath = realFile.absolutePath
+        )
+
+        val capturedImages = mutableListOf<CapturedImage>()
+        val pendingCalls = mutableListOf<Pair<String?, String?>>()
+        val traceLines = mutableListOf<String>()
+
+        val userService = ClipboardMonitorUserService(application).apply {
+            retryDelaysMsForTesting = listOf(0L)
+            sleepForTesting = {}
+            allowedFileIoRootsForTesting = listOf(tempSourceDir)
+        }
+        attachCallbackForTesting(
+            userService,
+            object : IClipboardMonitorCallback.Stub() {
+                override fun onClipboardTextChanged(text: String?) = Unit
+                override fun onClipboardImageReceived(
+                    pfd: ParcelFileDescriptor?,
+                    mimeType: String?,
+                    sizeBytes: Long,
+                    sourcePackage: String?
+                ) {
+                    capturedImages.add(
+                        CapturedImage(
+                            bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd!!).use { it.readBytes() },
+                            mimeType = mimeType,
+                            sizeBytes = sizeBytes,
+                            sourcePackage = sourcePackage
+                        )
+                    )
+                }
+
+                override fun onDiagnosticEvent(
+                    code: String?,
+                    exceptionClass: String?,
+                    authority: String?,
+                    mimeSource: String?
+                ) = Unit
+
+                override fun onTraceEvent(line: String?) {
+                    if (line != null) traceLines.add(line)
+                }
+
+                override fun onImageClipPending(uriString: String?, mimeType: String?) {
+                    pendingCalls.add(uriString to mimeType)
+                }
+            }
+        )
+
+        userService.dispatchClipData(
+            ClipData(ClipDescription("gallery", arrayOf("image/jpeg")), ClipData.Item(uri))
+        )
+
+        assertEquals(2, provider.openFileCallCount)
+        assertEquals(1, capturedImages.size)
+        assertArrayEquals(payload, capturedImages.single().bytes)
+        assertEquals("image/jpeg", capturedImages.single().mimeType)
+        assertTrue(pendingCalls.isEmpty())
+        assertEquals(0, userService.rejectedImageCount)
+
+        val joinedTrace = traceLines.joinToString("\n")
+        assertTrue("Expected us.open fileio ok in trace:\n$joinedTrace", joinedTrace.contains("us.open fileio ok auth=$authority"))
+        assertFalse(joinedTrace.contains(secretFileName))
+        assertFalse(joinedTrace.contains(tempSourceDir.absolutePath))
+    }
+
+    @Test
+    fun securityExceptionWithoutDataColumn_emitsOnImageClipPending_withoutPfd_andKeepsListenerAlive() {
+        ClipboardMonitorTrace.clear()
+        val authority = "com.example.test.clipmedia.e1pending"
+        val provider = Robolectric.buildContentProvider(ReliableTestContentProvider::class.java)
+            .create(authority)
+            .get()
+
+        val secretFileName = "secret_chrome_blob.png"
+        val deniedUri = Uri.parse("content://$authority/private/$secretFileName")
+        provider.entries[deniedUri.toString()] = ProviderEntry(
+            file = File(tempSourceDir, secretFileName).apply { writeBytes(Random(3201).nextBytes(1024)) },
+            mimeType = "image/png",
+            reportedSize = 1024L,
+            scriptedOpenFailures = ArrayDeque(
+                listOf(
+                    SecurityException("fileprovider denied 1"),
+                    SecurityException("fileprovider denied 2")
+                )
+            ),
+            dataPath = null
+        )
+
+        val okBytes = Random(3202).nextBytes(2048)
+        val okUri = Uri.parse("content://$authority/public/after_pending.png")
+        provider.entries[okUri.toString()] = ProviderEntry(
+            file = File(tempSourceDir, "after_pending.png").apply { writeBytes(okBytes) },
+            mimeType = "image/png",
+            reportedSize = okBytes.size.toLong()
+        )
+
+        val capturedImages = mutableListOf<CapturedImage>()
+        val pendingCalls = mutableListOf<Pair<String?, String?>>()
+        val traceLines = mutableListOf<String>()
+
+        val userService = ClipboardMonitorUserService(application).apply {
+            retryDelaysMsForTesting = listOf(0L)
+            sleepForTesting = {}
+        }
+        userService.startMonitoring(
+            object : IClipboardMonitorCallback.Stub() {
+                override fun onClipboardTextChanged(text: String?) = Unit
+                override fun onClipboardImageReceived(
+                    pfd: ParcelFileDescriptor?,
+                    mimeType: String?,
+                    sizeBytes: Long,
+                    sourcePackage: String?
+                ) {
+                    capturedImages.add(
+                        CapturedImage(
+                            bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd!!).use { it.readBytes() },
+                            mimeType = mimeType,
+                            sizeBytes = sizeBytes,
+                            sourcePackage = sourcePackage
+                        )
+                    )
+                }
+
+                override fun onDiagnosticEvent(
+                    code: String?,
+                    exceptionClass: String?,
+                    authority: String?,
+                    mimeSource: String?
+                ) = Unit
+
+                override fun onTraceEvent(line: String?) {
+                    if (line != null) traceLines.add(line)
+                }
+
+                override fun onImageClipPending(uriString: String?, mimeType: String?) {
+                    pendingCalls.add(uriString to mimeType)
+                }
+            }
+        )
+
+        userService.dispatchClipData(
+            ClipData(ClipDescription("chrome", arrayOf("image/png")), ClipData.Item(deniedUri))
+        )
+
+        assertEquals(listOf(deniedUri.toString() to "image/png"), pendingCalls)
+        assertEquals(0, capturedImages.size)
+        assertTrue(userService.isListenerActiveForTesting)
+
+        val joinedTrace = traceLines.joinToString("\n")
+        assertTrue("Expected us.pending sent in trace:\n$joinedTrace", joinedTrace.contains("us.pending sent auth=$authority"))
+        assertFalse(joinedTrace.contains(secretFileName))
+        assertFalse(joinedTrace.contains("/private/"))
+
+        // Listener remains alive and delivers subsequent valid image
+        userService.dispatchClipData(
+            ClipData(ClipDescription("ok", arrayOf("image/png")), ClipData.Item(okUri))
+        )
+        assertEquals(1, capturedImages.size)
+        assertArrayEquals(okBytes, capturedImages.single().bytes)
+        assertTrue(provider.openedPfds.all { it.closed })
     }
 
     private fun sha256Hex(bytes: ByteArray): String {

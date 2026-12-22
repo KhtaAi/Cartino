@@ -137,6 +137,10 @@ class ClipboardMonitorTraceTest {
                 override fun onTraceEvent(line: String?) {
                     callback.onTraceEvent(line)
                 }
+
+                override fun onImageClipPending(uriString: String?, mimeType: String?) {
+                    callback.onImageClipPending(uriString, mimeType)
+                }
             }
             val field = ClipboardMonitorUserService::class.java.getDeclaredField("callback")
             field.isAccessible = true
