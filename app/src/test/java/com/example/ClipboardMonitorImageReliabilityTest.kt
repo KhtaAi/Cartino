@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.Cursor
@@ -16,6 +17,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.CartinoDatabase
+import com.example.shizuku.ClipboardMonitorPolicy
 import com.example.shizuku.ClipboardMonitorUserService
 import com.example.shizuku.IClipboardMonitorCallback
 import com.example.util.ClipboardMediaStorage
@@ -264,6 +266,13 @@ class ClipboardMonitorImageReliabilityTest {
                     val bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd!!).use { it.readBytes() }
                     captured.add(CapturedImage(bytes, mimeType, sizeBytes, sourcePackage))
                 }
+
+                override fun onDiagnosticEvent(
+                    code: String?,
+                    exceptionClass: String?,
+                    authority: String?,
+                    mimeSource: String?
+                ) = Unit
             }
         )
 
@@ -330,6 +339,13 @@ class ClipboardMonitorImageReliabilityTest {
                     val bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd!!).use { it.readBytes() }
                     captured.add(CapturedImage(bytes, mimeType, sizeBytes, sourcePackage))
                 }
+
+                override fun onDiagnosticEvent(
+                    code: String?,
+                    exceptionClass: String?,
+                    authority: String?,
+                    mimeSource: String?
+                ) = Unit
             }
         )
 
@@ -388,6 +404,13 @@ class ClipboardMonitorImageReliabilityTest {
                     fakeBridge.callback!!.onClipboardImageReceived(pfd, mimeType, sizeBytes, sourcePackage)
                     runBlocking { ClipboardVaultManager.awaitPendingJobsForTesting() }
                 }
+
+                override fun onDiagnosticEvent(
+                    code: String?,
+                    exceptionClass: String?,
+                    authority: String?,
+                    mimeSource: String?
+                ) = Unit
             }
         )
 
@@ -511,6 +534,13 @@ class ClipboardMonitorImageReliabilityTest {
                     }
                     delivered.add(ParcelFileDescriptor.AutoCloseInputStream(pfd!!).use { it.readBytes() })
                 }
+
+                override fun onDiagnosticEvent(
+                    code: String?,
+                    exceptionClass: String?,
+                    authority: String?,
+                    mimeSource: String?
+                ) = Unit
             }
         )
 
@@ -575,6 +605,13 @@ class ClipboardMonitorImageReliabilityTest {
                 ) {
                     // Intentionally do NOT close pfd here to verify UserService's finally closes it
                 }
+
+                override fun onDiagnosticEvent(
+                    code: String?,
+                    exceptionClass: String?,
+                    authority: String?,
+                    mimeSource: String?
+                ) = Unit
             }
         )
 
@@ -652,6 +689,13 @@ class ClipboardMonitorImageReliabilityTest {
                 val bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd!!).use { it.readBytes() }
                 emittedImages.add(CapturedImage(bytes, mimeType, sizeBytes, sourcePackage))
             }
+
+            override fun onDiagnosticEvent(
+                code: String?,
+                exceptionClass: String?,
+                authority: String?,
+                mimeSource: String?
+            ) = Unit
         }
 
         // Initial startMonitoring must perform compensatory read for the existing image clip
@@ -710,6 +754,13 @@ class ClipboardMonitorImageReliabilityTest {
                 ) {
                     received.add(ParcelFileDescriptor.AutoCloseInputStream(pfd!!).use { it.readBytes() })
                 }
+
+                override fun onDiagnosticEvent(
+                    code: String?,
+                    exceptionClass: String?,
+                    authority: String?,
+                    mimeSource: String?
+                ) = Unit
             }
         )
 
@@ -731,6 +782,405 @@ class ClipboardMonitorImageReliabilityTest {
         assertEquals(1, received.size)
         assertEquals(5, provider.openFileCallCount)
         assertTrue(provider.openedPfds.all { it.closed })
+    }
+
+    @Test
+    fun chooseImageItemIndex_handlesHtmlPlusImage_textOnly_andUriWithoutMime() {
+        // 1) html + image description -> image index (1)
+        val htmlImageDesc = ClipDescription("web", arrayOf("text/html", "image/png"))
+        assertEquals(1, ClipboardMonitorPolicy.chooseImageItemIndex(htmlImageDesc, 2))
+
+        val htmlImageClip = ClipData(
+            htmlImageDesc,
+            ClipData.Item("caption", "<img src=\"https://example.test/p.png\">", null, null)
+        ).apply {
+            addItem(ClipData.Item(Uri.parse("content://com.example.web/img/1")))
+        }
+        assertEquals(1, ClipboardMonitorPolicy.chooseImageItemIndex(htmlImageClip))
+
+        // 2) Text-only clip -> -1
+        val textDesc = ClipDescription("txt", arrayOf("text/plain"))
+        assertEquals(-1, ClipboardMonitorPolicy.chooseImageItemIndex(textDesc, 1))
+        assertEquals(-1, ClipboardMonitorPolicy.chooseImageItemIndex(ClipData.newPlainText("lbl", "hello")))
+
+        // 3) URI clip without image MIME -> URI item index
+        val uriOnlyNoImageMime = ClipData(
+            ClipDescription("bin", arrayOf("application/octet-stream")),
+            ClipData.Item(Uri.parse("content://com.example.web/blob/42"))
+        )
+        assertEquals(0, ClipboardMonitorPolicy.chooseImageItemIndex(uriOnlyNoImageMime))
+
+        val htmlThenUriNoImageMime = ClipData(
+            ClipDescription("web", arrayOf("text/html", "text/uri-list")),
+            ClipData.Item("caption", "<p>hi</p>", null, null)
+        ).apply {
+            addItem(ClipData.Item(Uri.parse("content://com.example.web/blob/photo.webp")))
+        }
+        assertEquals(1, ClipboardMonitorPolicy.chooseImageItemIndex(htmlThenUriNoImageMime))
+
+        // Verify MIME source labels across description / resolver / extension / fallback
+        assertEquals(
+            ClipboardMonitorPolicy.MimeResolution("image/png", ClipboardMonitorPolicy.MIME_SOURCE_DESCRIPTION),
+            ClipboardMonitorPolicy.resolveImageOrClipMimeTypeWithSource(htmlImageClip) { null }
+        )
+        assertEquals(
+            ClipboardMonitorPolicy.MimeResolution("image/jpeg", ClipboardMonitorPolicy.MIME_SOURCE_RESOLVER),
+            ClipboardMonitorPolicy.resolveImageOrClipMimeTypeWithSource(uriOnlyNoImageMime) { "image/jpeg" }
+        )
+        assertEquals(
+            ClipboardMonitorPolicy.MimeResolution("image/webp", ClipboardMonitorPolicy.MIME_SOURCE_EXTENSION),
+            ClipboardMonitorPolicy.resolveImageOrClipMimeTypeWithSource(htmlThenUriNoImageMime) { null }
+        )
+        val wildcardClip = ClipData(
+            ClipDescription("wild", arrayOf("image/*")),
+            ClipData.Item(Uri.parse("content://com.example.web/blob/noext"))
+        )
+        assertEquals(
+            ClipboardMonitorPolicy.MimeResolution("image/*", ClipboardMonitorPolicy.MIME_SOURCE_FALLBACK),
+            ClipboardMonitorPolicy.resolveImageOrClipMimeTypeWithSource(wildcardClip) { null }
+        )
+    }
+
+    @Test
+    fun userService_usesShellIdentityResolverSeam_withComAndroidShellCallingPackage() {
+        val authority = "com.example.test.clipmedia.shellid"
+        val provider = Robolectric.buildContentProvider(ReliableTestContentProvider::class.java)
+            .create(authority)
+            .get()
+
+        val bytesA = Random(1201).nextBytes(2048)
+        val uriA = Uri.parse("content://$authority/item/shell_a")
+        provider.entries[uriA.toString()] = ProviderEntry(
+            file = File(tempSourceDir, "shell_a.png").apply { writeBytes(bytesA) },
+            mimeType = "image/png",
+            reportedSize = bytesA.size.toLong()
+        )
+
+        val bytesB = Random(1202).nextBytes(2048)
+        val uriB = Uri.parse("content://$authority/item/shell_b")
+        provider.entries[uriB.toString()] = ProviderEntry(
+            file = File(tempSourceDir, "shell_b.webp").apply { writeBytes(bytesB) },
+            mimeType = "image/webp",
+            reportedSize = bytesB.size.toLong()
+        )
+
+        val captured = mutableListOf<CapturedImage>()
+        val cb = object : IClipboardMonitorCallback.Stub() {
+            override fun onClipboardTextChanged(text: String?) = Unit
+            override fun onClipboardImageReceived(
+                pfd: ParcelFileDescriptor?,
+                mimeType: String?,
+                sizeBytes: Long,
+                sourcePackage: String?
+            ) {
+                captured.add(
+                    CapturedImage(
+                        bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd!!).use { it.readBytes() },
+                        mimeType = mimeType,
+                        sizeBytes = sizeBytes,
+                        sourcePackage = sourcePackage
+                    )
+                )
+            }
+
+            override fun onDiagnosticEvent(
+                code: String?,
+                exceptionClass: String?,
+                authority: String?,
+                mimeSource: String?
+            ) = Unit
+        }
+
+        // Part A: resolverFactoryForTesting seam asserts callingPackage == com.android.shell
+        val factoryCallingPackages = mutableListOf<String>()
+        val userServiceWithFactory = ClipboardMonitorUserService(application).apply {
+            resolverFactoryForTesting = { ctx, callingPkg ->
+                factoryCallingPackages.add(callingPkg)
+                ctx?.contentResolver
+            }
+        }
+        attachCallbackForTesting(userServiceWithFactory, cb)
+
+        userServiceWithFactory.dispatchClipData(
+            ClipData(ClipDescription("imgA", arrayOf("image/*")), ClipData.Item(uriA))
+        )
+        assertEquals(listOf(ClipboardMonitorUserService.SHELL_PACKAGE_NAME), factoryCallingPackages)
+        assertEquals("com.android.shell", userServiceWithFactory.lastResolverCallingPackageForTesting)
+        assertEquals(1, captured.size)
+        assertEquals("image/png", captured[0].mimeType)
+        assertArrayEquals(bytesA, captured[0].bytes)
+
+        // Part B: packageContextFactoryForTesting seam asserts createPackageContext flags and com.android.shell identity
+        var seenPackage: String? = null
+        var seenFlags: Int? = null
+        var wrapperResolverQueries = 0
+        val shellWrappedContext = object : ContextWrapper(application) {
+            override fun getPackageName(): String = ClipboardMonitorUserService.SHELL_PACKAGE_NAME
+            override fun getOpPackageName(): String = ClipboardMonitorUserService.SHELL_PACKAGE_NAME
+            override fun getContentResolver(): android.content.ContentResolver {
+                wrapperResolverQueries++
+                return super.getContentResolver()
+            }
+        }
+        val userServiceWithContextSeam = ClipboardMonitorUserService(application).apply {
+            packageContextFactoryForTesting = { _, pkg, flags ->
+                seenPackage = pkg
+                seenFlags = flags
+                shellWrappedContext
+            }
+        }
+        attachCallbackForTesting(userServiceWithContextSeam, cb)
+
+        userServiceWithContextSeam.dispatchClipData(
+            ClipData(ClipDescription("imgB", arrayOf("image/*")), ClipData.Item(uriB))
+        )
+        assertEquals("com.android.shell", seenPackage)
+        assertEquals(Context.CONTEXT_IGNORE_SECURITY, seenFlags)
+        assertTrue(wrapperResolverQueries > 0)
+        assertEquals("com.android.shell", userServiceWithContextSeam.lastResolverCallingPackageForTesting)
+        assertEquals(2, captured.size)
+        assertEquals("image/webp", captured[1].mimeType)
+        assertArrayEquals(bytesB, captured[1].bytes)
+        assertTrue(provider.openedPfds.all { it.closed })
+    }
+
+    @Test
+    fun multiItemWebClip_item0HtmlAndItem1Image_deliversImageCallback_inEventAndCompensatoryPaths() {
+        val authority = "com.example.test.clipmedia.multiitem"
+        val provider = Robolectric.buildContentProvider(ReliableTestContentProvider::class.java)
+            .create(authority)
+            .get()
+
+        val webImageBytes = Random(1301).nextBytes(4096)
+        val webImageUri = Uri.parse("content://$authority/web/copied_image_no_ext")
+        provider.entries[webImageUri.toString()] = ProviderEntry(
+            file = File(tempSourceDir, "web_img.png").apply { writeBytes(webImageBytes) },
+            mimeType = "image/png",
+            reportedSize = webImageBytes.size.toLong()
+        )
+
+        val multiItemClip = ClipData(
+            ClipDescription("web-img", arrayOf("text/html", "image/png")),
+            ClipData.Item("alt", "<img src=\"https://example.test/img.png\">", null, null)
+        ).apply {
+            addItem(ClipData.Item(webImageUri))
+        }
+
+        val capturedImages = mutableListOf<CapturedImage>()
+        val capturedTexts = mutableListOf<String?>()
+        val cb = object : IClipboardMonitorCallback.Stub() {
+            override fun onClipboardTextChanged(text: String?) {
+                capturedTexts.add(text)
+            }
+
+            override fun onClipboardImageReceived(
+                pfd: ParcelFileDescriptor?,
+                mimeType: String?,
+                sizeBytes: Long,
+                sourcePackage: String?
+            ) {
+                capturedImages.add(
+                    CapturedImage(
+                        bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd!!).use { it.readBytes() },
+                        mimeType = mimeType,
+                        sizeBytes = sizeBytes,
+                        sourcePackage = sourcePackage
+                    )
+                )
+            }
+
+            override fun onDiagnosticEvent(
+                code: String?,
+                exceptionClass: String?,
+                authority: String?,
+                mimeSource: String?
+            ) = Unit
+        }
+
+        // Event path
+        val userServiceEvent = ClipboardMonitorUserService(application)
+        attachCallbackForTesting(userServiceEvent, cb)
+        userServiceEvent.dispatchClipData(multiItemClip, sourcePackageOverride = "com.android.chrome")
+
+        assertEquals(0, capturedTexts.size)
+        assertEquals(1, capturedImages.size)
+        assertEquals("image/png", capturedImages[0].mimeType)
+        assertEquals("com.android.chrome", capturedImages[0].sourcePackage)
+        assertArrayEquals(webImageBytes, capturedImages[0].bytes)
+
+        // Compensatory read path
+        val userServiceComp = ClipboardMonitorUserService(application).apply {
+            primaryClipOverrideForTesting = { multiItemClip to "com.android.chrome" }
+        }
+        userServiceComp.startMonitoring(cb)
+        assertEquals(2, capturedImages.size)
+        assertArrayEquals(webImageBytes, capturedImages[1].bytes)
+        assertEquals(2, provider.openFileCallCount)
+        assertTrue(provider.openedPfds.all { it.closed })
+    }
+
+    @Test
+    fun openSecurityException_retriesOnceWithSameResolver_logsOpenSecurityWithoutContent_andListenerSurvives() {
+        val authority = "com.example.test.clipmedia.security"
+        val provider = Robolectric.buildContentProvider(ReliableTestContentProvider::class.java)
+            .create(authority)
+            .get()
+
+        val secretFileName = "secret_user_passport_scan.png"
+        val deniedUri = Uri.parse("content://$authority/private/$secretFileName")
+        provider.entries[deniedUri.toString()] = ProviderEntry(
+            file = File(tempSourceDir, secretFileName).apply { writeBytes(Random(1401).nextBytes(1024)) },
+            mimeType = "image/png",
+            reportedSize = 1024L,
+            scriptedOpenFailures = ArrayDeque(
+                listOf(
+                    SecurityException("grant missing attempt 1"),
+                    SecurityException("grant missing attempt 2")
+                )
+            )
+        )
+
+        val okBytes = Random(1402).nextBytes(2048)
+        val okUri = Uri.parse("content://$authority/public/next_ok")
+        provider.entries[okUri.toString()] = ProviderEntry(
+            file = File(tempSourceDir, "next_ok.png").apply { writeBytes(okBytes) },
+            mimeType = "image/png",
+            reportedSize = okBytes.size.toLong()
+        )
+
+        val resolverIdentityCalls = mutableListOf<String>()
+        val recordedDelays = mutableListOf<Long>()
+        val capturedImages = mutableListOf<CapturedImage>()
+
+        val userService = ClipboardMonitorUserService(application).apply {
+            retryDelaysMsForTesting = listOf(250L) // exactly 1 retry
+            sleepForTesting = { delayMs -> recordedDelays.add(delayMs) }
+            resolverFactoryForTesting = { ctx, callingPkg ->
+                resolverIdentityCalls.add(callingPkg)
+                ctx?.contentResolver
+            }
+        }
+        userService.startMonitoring(
+            object : IClipboardMonitorCallback.Stub() {
+                override fun onClipboardTextChanged(text: String?) = Unit
+                override fun onClipboardImageReceived(
+                    pfd: ParcelFileDescriptor?,
+                    mimeType: String?,
+                    sizeBytes: Long,
+                    sourcePackage: String?
+                ) {
+                    capturedImages.add(
+                        CapturedImage(
+                            bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd!!).use { it.readBytes() },
+                            mimeType = mimeType,
+                            sizeBytes = sizeBytes,
+                            sourcePackage = sourcePackage
+                        )
+                    )
+                }
+
+                override fun onDiagnosticEvent(
+                    code: String?,
+                    exceptionClass: String?,
+                    authority: String?,
+                    mimeSource: String?
+                ) {
+                    SyncLogger.log(
+                        "CLIPBOARD_MONITOR",
+                        "code=$code, exc=$exceptionClass, authority=$authority, mimeSource=$mimeSource"
+                    )
+                }
+            }
+        )
+
+        // First clip hits SecurityException on initial attempt + 1 retry -> final rejection
+        userService.dispatchClipData(
+            ClipData(ClipDescription("denied", arrayOf("image/png")), ClipData.Item(deniedUri))
+        )
+
+        assertEquals(2, provider.openFileCallCount)
+        assertEquals(1, userService.retryAttemptCount)
+        assertEquals(listOf(250L), recordedDelays)
+        assertEquals(1, userService.rejectedImageCount)
+        assertEquals(0, capturedImages.size)
+        assertTrue(userService.isListenerActiveForTesting)
+        assertEquals(listOf("com.android.shell"), resolverIdentityCalls)
+
+        val logs = SyncLogger.getAllLogsText()
+        assertTrue(logs.contains("[CLIPBOARD_MONITOR]"))
+        assertTrue(logs.contains("code=open_security"))
+        assertTrue(logs.contains("exc=SecurityException"))
+        assertTrue(logs.contains("authority=$authority"))
+        assertTrue(logs.contains("mimeSource=description"))
+        assertFalse(logs.contains(secretFileName))
+        assertFalse(logs.contains("/private/"))
+
+        // Listener remains alive and delivers subsequent valid image
+        userService.dispatchClipData(
+            ClipData(ClipDescription("ok", arrayOf("image/png")), ClipData.Item(okUri))
+        )
+        assertEquals(1, capturedImages.size)
+        assertArrayEquals(okBytes, capturedImages.single().bytes)
+        assertTrue(provider.openedPfds.all { it.closed })
+    }
+
+    @Test
+    fun rejectionLogs_noImageItemAndMimeUnresolved_emitStructuredCodesWithoutLeakingPaths() {
+        val authority = "com.example.test.clipmedia.logcodes"
+        val provider = Robolectric.buildContentProvider(ReliableTestContentProvider::class.java)
+            .create(authority)
+            .get()
+
+        val secretDocName = "private_contract_2026.pdf"
+        val pdfUri = Uri.parse("content://$authority/docs/$secretDocName")
+        provider.entries[pdfUri.toString()] = ProviderEntry(
+            file = File(tempSourceDir, secretDocName).apply { writeBytes("%PDF-1.7".toByteArray()) },
+            mimeType = "application/pdf",
+            reportedSize = 8L
+        )
+
+        val userService = ClipboardMonitorUserService(application)
+        attachCallbackForTesting(
+            userService,
+            object : IClipboardMonitorCallback.Stub() {
+                override fun onClipboardTextChanged(text: String?) = Unit
+                override fun onClipboardImageReceived(
+                    pfd: ParcelFileDescriptor?,
+                    mimeType: String?,
+                    sizeBytes: Long,
+                    sourcePackage: String?
+                ) = Unit
+
+                override fun onDiagnosticEvent(
+                    code: String?,
+                    exceptionClass: String?,
+                    authority: String?,
+                    mimeSource: String?
+                ) {
+                    SyncLogger.log(
+                        "CLIPBOARD_MONITOR",
+                        "code=$code, exc=$exceptionClass, authority=$authority, mimeSource=$mimeSource"
+                    )
+                }
+            }
+        )
+
+        // Image description with null URI -> no_image_item
+        userService.dispatchClipData(
+            ClipData(ClipDescription("empty-img", arrayOf("image/png")), ClipData.Item(null as String?))
+        )
+        // Non-image URI without text -> mime_unresolved
+        userService.dispatchClipData(
+            ClipData(ClipDescription("pdf", arrayOf("application/pdf")), ClipData.Item(pdfUri))
+        )
+
+        assertEquals(2, userService.rejectedImageCount)
+        val logs = SyncLogger.getAllLogsText()
+        assertTrue(logs.contains("code=no_image_item"))
+        assertTrue(logs.contains("code=mime_unresolved"))
+        assertTrue(logs.contains("authority=$authority"))
+        assertFalse(logs.contains(secretDocName))
+        assertFalse(logs.contains("/docs/"))
     }
 
     private fun sha256Hex(bytes: ByteArray): String {

@@ -594,12 +594,19 @@ object ClipboardVaultManager {
         }.getOrNull()
     }
 
+    private fun shouldReadSystemClipboardOnOpen(context: Context): Boolean {
+        if (!isReadSystemClipboardOnOpenEnabled(context)) return false
+        val monitorActiveAndReady = ClipboardMonitorService.isMonitorEnabled(context) &&
+            ShizukuHelper.isFullyReady(context)
+        return !monitorActiveAndReady
+    }
+
     fun onAppResumedUnlocked(
         context: Context,
         nowMillis: Long = System.currentTimeMillis()
     ): Job {
         val appContext = context.applicationContext
-        val shouldReadSystem = isReadSystemClipboardOnOpenEnabled(appContext)
+        val shouldReadSystem = shouldReadSystemClipboardOnOpen(appContext)
         val clipText = if (shouldReadSystem) readSystemClipboardText(appContext) else null
 
         return launchTrackedIo {
@@ -620,6 +627,9 @@ object ClipboardVaultManager {
                 context = appContext,
                 nowMillis = nowMillis
             )
+            enforceRecentLimit(
+                context = appContext
+            )
         }
     }
 
@@ -628,7 +638,7 @@ object ClipboardVaultManager {
         nowMillis: Long = System.currentTimeMillis()
     ): Job {
         val appContext = context.applicationContext
-        val shouldReadSystem = isReadSystemClipboardOnOpenEnabled(appContext)
+        val shouldReadSystem = shouldReadSystemClipboardOnOpen(appContext)
         val clipData = if (shouldReadSystem) {
             runCatching {
                 val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -666,6 +676,9 @@ object ClipboardVaultManager {
             sweepExpiredRecent(
                 context = appContext,
                 nowMillis = nowMillis
+            )
+            enforceRecentLimit(
+                context = appContext
             )
         }
     }

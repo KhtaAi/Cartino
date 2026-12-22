@@ -1,6 +1,7 @@
 package com.example.shizuku
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.net.Uri
 import android.os.Build
 import android.webkit.MimeTypeMap
@@ -92,6 +93,130 @@ object ClipboardMonitorPolicy {
     }
 
     /**
+     * Resolved MIME type paired with the source that supplied it:
+     * `"description"`, `"resolver"`, `"extension"`, `"fallback"`, or `"none"`.
+     */
+    data class MimeResolution(
+        val mimeType: String?,
+        val source: String
+    )
+
+    const val MIME_SOURCE_DESCRIPTION = "description"
+    const val MIME_SOURCE_RESOLVER = "resolver"
+    const val MIME_SOURCE_EXTENSION = "extension"
+    const val MIME_SOURCE_FALLBACK = "fallback"
+    const val MIME_SOURCE_NONE = "none"
+
+    /**
+     * Selects the index of the best candidate image item inside a (possibly multi-item) clip.
+     *
+     * Rules:
+     * 1. Returns the first index whose [clipDescription] MIME type starts with `image/`.
+     *    When [hasUriAt] is provided, prefers an `image/` MIME index that actually holds a URI.
+     * 2. If no `image/` MIME matched a URI item and [hasUriAt] is provided, returns the first
+     *    index in `0 until itemCount` with a non-null URI so the caller can resolve MIME via
+     *    resolver, URI extension, or wildcard fallback.
+     * 3. Returns `-1` when no image candidate exists.
+     */
+    fun chooseImageItemIndex(
+        clipDescription: ClipDescription?,
+        itemCount: Int,
+        hasUriAt: ((Int) -> Boolean)? = null
+    ): Int {
+        if (itemCount <= 0) return -1
+        var foundAnyImageMime = false
+        if (clipDescription != null) {
+            val mimeCount = clipDescription.mimeTypeCount
+            for (i in 0 until mimeCount) {
+                val mime = clipDescription.getMimeType(i)
+                if (isSupportedImageMime(mime)) {
+                    foundAnyImageMime = true
+                    if (hasUriAt != null) {
+                        if (i < itemCount && hasUriAt(i)) {
+                            return i
+                        }
+                    } else if (i < itemCount) {
+                        return i
+                    }
+                }
+            }
+        }
+        if (hasUriAt != null) {
+            for (i in 0 until itemCount) {
+                if (hasUriAt(i)) {
+                    return i
+                }
+            }
+        } else if (foundAnyImageMime) {
+            return 0
+        }
+        return -1
+    }
+
+    /**
+     * Convenience overload that inspects [clipData] items for non-null URIs.
+     */
+    fun chooseImageItemIndex(clipData: ClipData?): Int {
+        if (clipData == null || clipData.itemCount <= 0) return -1
+        return chooseImageItemIndex(
+            clipDescription = clipData.description,
+            itemCount = clipData.itemCount,
+            hasUriAt = { index -> clipData.getItemAt(index)?.uri != null }
+        )
+    }
+
+    /**
+     * Resolves MIME type and its source using the reliability fallback chain for [itemIndex]:
+     * 1. Concrete `image/<subtype>` from [ClipData.getDescription] (`description`).
+     * 2. If missing, non-image, or wildcard, query shell [resolverGetType] for item URI (`resolver`).
+     * 3. Fall back to URI extension (`extension`) or wildcard image fallback (`fallback`).
+     */
+    fun resolveImageOrClipMimeTypeWithSource(
+        clipData: ClipData?,
+        itemIndex: Int = chooseImageItemIndex(clipData).takeIf { it >= 0 } ?: 0,
+        resolverGetType: (Uri) -> String?
+    ): MimeResolution {
+        if (clipData == null || clipData.itemCount <= 0) {
+            return MimeResolution(null, MIME_SOURCE_NONE)
+        }
+        val descMime = extractMimeTypeFromDescription(clipData)
+        if (isConcreteImageMime(descMime)) {
+            return MimeResolution(descMime, MIME_SOURCE_DESCRIPTION)
+        }
+        val safeIndex = itemIndex.coerceIn(0, clipData.itemCount - 1)
+        val uri = clipData.getItemAt(safeIndex)?.uri
+            ?: return if (descMime != null) {
+                MimeResolution(descMime, MIME_SOURCE_DESCRIPTION)
+            } else {
+                MimeResolution(null, MIME_SOURCE_NONE)
+            }
+        val resolverMime = runCatching { resolverGetType(uri) }
+            .getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?.lowercase()
+        if (isConcreteImageMime(resolverMime)) {
+            return MimeResolution(resolverMime, MIME_SOURCE_RESOLVER)
+        }
+        val uriExtMime = inferMimeTypeFromUri(uri)?.lowercase()
+        if (isConcreteImageMime(uriExtMime)) {
+            return MimeResolution(uriExtMime, MIME_SOURCE_EXTENSION)
+        }
+        if (isSupportedImageMime(descMime)) {
+            return MimeResolution(descMime, MIME_SOURCE_FALLBACK)
+        }
+        if (isSupportedImageMime(resolverMime)) {
+            return MimeResolution(resolverMime, MIME_SOURCE_RESOLVER)
+        }
+        return when {
+            descMime != null -> MimeResolution(descMime, MIME_SOURCE_DESCRIPTION)
+            resolverMime != null -> MimeResolution(resolverMime, MIME_SOURCE_RESOLVER)
+            uriExtMime != null -> MimeResolution(uriExtMime, MIME_SOURCE_EXTENSION)
+            else -> MimeResolution(null, MIME_SOURCE_NONE)
+        }
+    }
+
+    /**
      * Resolves MIME type using the reliability fallback chain:
      * 1. Concrete `image/<subtype>` from [ClipData.getDescription].
      * 2. If missing, non-image, or `image/<wildcard>`, query shell [resolverGetType] for [Uri].
@@ -101,31 +226,11 @@ object ClipboardMonitorPolicy {
         clipData: ClipData?,
         resolverGetType: (Uri) -> String?
     ): String? {
-        if (clipData == null || clipData.itemCount <= 0) return null
-        val descMime = extractMimeTypeFromDescription(clipData)
-        if (isConcreteImageMime(descMime)) {
-            return descMime
-        }
-        val uri = clipData.getItemAt(0)?.uri ?: return descMime
-        val resolverMime = runCatching { resolverGetType(uri) }
-            .getOrNull()
-            ?.trim()
-            ?.takeIf { it.isNotBlank() }
-            ?.lowercase()
-        if (isConcreteImageMime(resolverMime)) {
-            return resolverMime
-        }
-        val uriExtMime = inferMimeTypeFromUri(uri)?.lowercase()
-        if (isConcreteImageMime(uriExtMime)) {
-            return uriExtMime
-        }
-        if (isSupportedImageMime(descMime)) {
-            return descMime
-        }
-        if (isSupportedImageMime(resolverMime)) {
-            return resolverMime
-        }
-        return descMime ?: resolverMime ?: uriExtMime
+        return resolveImageOrClipMimeTypeWithSource(
+            clipData = clipData,
+            itemIndex = chooseImageItemIndex(clipData).takeIf { it >= 0 } ?: 0,
+            resolverGetType = resolverGetType
+        ).mimeType
     }
 
     /**

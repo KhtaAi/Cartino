@@ -3,6 +3,7 @@ package com.example.shizuku
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
 import android.os.Binder
@@ -14,8 +15,10 @@ import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.RemoteException
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
+import android.webkit.MimeTypeMap
 import androidx.annotation.Keep
 import androidx.annotation.VisibleForTesting
 import com.example.util.ClipboardMediaStorage
@@ -55,6 +58,10 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
     // Fallback Context ClipboardManager state (when running in environments where ClipboardManager works)
     private var fallbackClipboardManager: ClipboardManager? = null
     private var fallbackListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+
+    // Cached shell-identity Context for ContentResolver getType/query/openFileDescriptor calls
+    private var cachedShellContext: Context? = null
+    private var cachedShellContextPackage: String? = null
 
     constructor(context: Context) : super() {
         this.serviceContext = context
@@ -193,6 +200,23 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
     internal var contentResolverForTesting: ContentResolver? = null
 
     @VisibleForTesting
+    internal var resolverFactoryForTesting: ((Context?, String) -> ContentResolver?)? = null
+
+    @VisibleForTesting
+    internal var packageContextFactoryForTesting: ((Context, String, Int) -> Context?)? = null
+        set(value) {
+            field = value
+            synchronized(stateLock) {
+                cachedShellContext = null
+                cachedShellContextPackage = null
+            }
+        }
+
+    @VisibleForTesting
+    internal var lastResolverCallingPackageForTesting: String? = null
+        private set
+
+    @VisibleForTesting
     internal var maxImageBytesForTesting: Long = ClipboardMediaStorage.MAX_IMAGE_BYTES
 
     @VisibleForTesting
@@ -204,6 +228,9 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
     @VisibleForTesting
     internal var primaryClipOverrideForTesting: (() -> Pair<ClipData?, String?>)? = null
 
+    @VisibleForTesting
+    internal var screenshotUriForTesting: Uri? = null
+
     private fun handleClipChangedFromSystemIClipboard() {
         try {
             val clipData = readPrimaryClipFromSystemIClipboard()
@@ -214,23 +241,340 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
         }
     }
 
+    private fun resolveShellIdentityContext(baseContext: Context?, callingPackage: String): Context? {
+        if (baseContext == null) return null
+        val currentPkg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { baseContext.opPackageName }.getOrNull()
+        } else {
+            runCatching { baseContext.packageName }.getOrNull()
+        }
+        if (currentPkg == callingPackage) {
+            return baseContext
+        }
+        val customFactory = packageContextFactoryForTesting
+        if (customFactory != null) {
+            return runCatching {
+                customFactory(baseContext, callingPackage, Context.CONTEXT_IGNORE_SECURITY)
+            }.getOrNull() ?: baseContext
+        }
+        return runCatching {
+            baseContext.createPackageContext(callingPackage, Context.CONTEXT_IGNORE_SECURITY)
+        }.getOrElse { t ->
+            Log.d(
+                TAG,
+                "createPackageContext($callingPackage) unavailable (${t.javaClass.simpleName}); falling back to serviceContext"
+            )
+            baseContext
+        }
+    }
+
+    private fun resolveEffectiveContentResolver(): ContentResolver? {
+        val targetCallingPackage = synchronized(stateLock) {
+            if (systemIClipboard != null) systemCallingPackage else SHELL_PACKAGE_NAME
+        }
+        lastResolverCallingPackageForTesting = targetCallingPackage
+        contentResolverForTesting?.let { return it }
+        resolverFactoryForTesting?.let { factory ->
+            return factory(serviceContext, targetCallingPackage)
+        }
+        val base = serviceContext ?: return null
+        val resolvedContext = synchronized(stateLock) {
+            val cached = cachedShellContext
+            if (cached != null && cachedShellContextPackage == targetCallingPackage) {
+                cached
+            } else {
+                resolveShellIdentityContext(base, targetCallingPackage).also { ctx ->
+                    cachedShellContext = ctx
+                    cachedShellContextPackage = targetCallingPackage
+                }
+            }
+        }
+        return resolvedContext?.contentResolver
+    }
+
+    private fun sanitizeAuthority(authority: String?): String {
+        val trimmed = authority?.trim().orEmpty()
+        return if (trimmed.isEmpty() || trimmed.contains('/') || trimmed.contains('\\')) {
+            "none"
+        } else {
+            trimmed
+        }
+    }
+
+    private fun logImageRejection(
+        reasonCode: String,
+        exceptionClass: String = "none",
+        sourceAuthority: String? = null,
+        mimeSource: String = ClipboardMonitorPolicy.MIME_SOURCE_NONE
+    ) {
+        rejectedImageCount++
+        val safeAuthority = sanitizeAuthority(sourceAuthority)
+        val safeException = exceptionClass.trim().ifEmpty { "none" }
+        val safeMimeSource = mimeSource.trim().ifEmpty { ClipboardMonitorPolicy.MIME_SOURCE_NONE }
+        val message =
+            "رد تصویر کلیپ‌بورد: code=$reasonCode, exc=$safeException, authority=$safeAuthority, mimeSource=$safeMimeSource, count=$rejectedImageCount"
+        Log.w(TAG, message)
+        val targetCallback = synchronized(stateLock) { callback }
+        if (targetCallback != null) {
+            runCatching {
+                targetCallback.onDiagnosticEvent(
+                    reasonCode,
+                    safeException,
+                    safeAuthority,
+                    safeMimeSource
+                )
+            }
+        }
+    }
+
+    override fun scanScreenshots(sinceMillis: Long): Int {
+        val targetCallback = synchronized(stateLock) { callback } ?: return 0
+        val baseUri = screenshotUriForTesting ?: MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val resolver = resolveEffectiveContentResolver()
+        if (resolver == null) {
+            logImageRejection(
+                reasonCode = REASON_OPEN_IO,
+                exceptionClass = "NullResolver",
+                sourceAuthority = baseUri.authority,
+                mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_NONE
+            )
+            return 0
+        }
+
+        val sinceSeconds = if (sinceMillis > 0L) sinceMillis / 1000L else 0L
+        val projection = buildList {
+            add(MediaStore.Images.Media._ID)
+            add(MediaStore.Images.Media.MIME_TYPE)
+            add(MediaStore.Images.Media.DATE_ADDED)
+            add(MediaStore.Images.Media.DISPLAY_NAME)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Images.Media.RELATIVE_PATH)
+            }
+            add(MediaStore.Images.Media.DATA)
+        }.toTypedArray()
+        val selection = "${MediaStore.Images.Media.DATE_ADDED} > ?"
+        val selectionArgs = arrayOf(sinceSeconds.toString())
+        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} ASC"
+        val maxBytes = maxImageBytesForTesting
+
+        var emittedCount = 0
+        try {
+            resolver.query(baseUri, projection, selection, selectionArgs, sortOrder)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+                val mimeIdx = cursor.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
+                val dateIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
+                val nameIdx = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                val relPathIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+                } else {
+                    -1
+                }
+                val dataIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
+
+                while (cursor.moveToNext()) {
+                    synchronized(stateLock) {
+                        if (callback !== targetCallback) return emittedCount
+                    }
+                    val dateAdded = if (dateIdx >= 0 && !cursor.isNull(dateIdx)) cursor.getLong(dateIdx) else -1L
+                    if (dateAdded <= sinceSeconds) continue
+
+                    val relPath = if (relPathIdx >= 0 && !cursor.isNull(relPathIdx)) cursor.getString(relPathIdx) else null
+                    val dataPath = if (dataIdx >= 0 && !cursor.isNull(dataIdx)) cursor.getString(dataIdx) else null
+                    val displayName = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else null
+                    if (!isScreenshotMediaRow(relPath, dataPath, displayName)) continue
+
+                    if (idIdx < 0 || cursor.isNull(idIdx)) continue
+                    val rowId = cursor.getLong(idIdx)
+                    val itemUri = ContentUris.withAppendedId(baseUri, rowId)
+
+                    val colMime = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) {
+                        cursor.getString(mimeIdx)?.trim()?.lowercase()
+                    } else {
+                        null
+                    }
+                    val (resolvedMime, mimeSource) = resolveScreenshotMime(
+                        columnMime = colMime,
+                        itemUri = itemUri,
+                        displayName = displayName,
+                        resolver = resolver
+                    )
+                    if (!ClipboardMonitorPolicy.isSupportedImageMime(resolvedMime)) {
+                        logImageRejection(
+                            reasonCode = REASON_MIME_UNRESOLVED,
+                            exceptionClass = "none",
+                            sourceAuthority = itemUri.authority,
+                            mimeSource = mimeSource
+                        )
+                        continue
+                    }
+
+                    var pfd: ParcelFileDescriptor? = null
+                    try {
+                        pfd = resolver.openFileDescriptor(itemUri, "r")
+                        if (pfd == null) {
+                            logImageRejection(
+                                reasonCode = REASON_OPEN_IO,
+                                exceptionClass = "NullPfd",
+                                sourceAuthority = itemUri.authority,
+                                mimeSource = mimeSource
+                            )
+                            continue
+                        }
+                        val statSize = runCatching { pfd.statSize }.getOrDefault(-1L)
+                        if (statSize > maxBytes) {
+                            logImageRejection(
+                                reasonCode = REASON_OVERSIZE,
+                                exceptionClass = "none",
+                                sourceAuthority = itemUri.authority,
+                                mimeSource = mimeSource
+                            )
+                            continue
+                        }
+                        targetCallback.onClipboardImageReceived(
+                            pfd,
+                            resolvedMime,
+                            -1L,
+                            SCREENSHOT_SOURCE_PACKAGE
+                        )
+                        emittedCount++
+                    } catch (e: DeadObjectException) {
+                        Log.w(TAG, "Screenshot callback binder dead (${e.javaClass.simpleName}); stopping UserService listener")
+                        stopMonitoring()
+                        return emittedCount
+                    } catch (e: SecurityException) {
+                        logImageRejection(
+                            reasonCode = REASON_OPEN_SECURITY,
+                            exceptionClass = e.javaClass.simpleName,
+                            sourceAuthority = itemUri.authority,
+                            mimeSource = mimeSource
+                        )
+                    } catch (e: FileNotFoundException) {
+                        logImageRejection(
+                            reasonCode = REASON_OPEN_IO,
+                            exceptionClass = e.javaClass.simpleName,
+                            sourceAuthority = itemUri.authority,
+                            mimeSource = mimeSource
+                        )
+                    } catch (e: IOException) {
+                        logImageRejection(
+                            reasonCode = REASON_OPEN_IO,
+                            exceptionClass = e.javaClass.simpleName,
+                            sourceAuthority = itemUri.authority,
+                            mimeSource = mimeSource
+                        )
+                    } catch (t: Throwable) {
+                        logImageRejection(
+                            reasonCode = REASON_IMPORT_FAIL,
+                            exceptionClass = t.javaClass.simpleName.ifBlank { "Throwable" },
+                            sourceAuthority = itemUri.authority,
+                            mimeSource = mimeSource
+                        )
+                    } finally {
+                        runCatching { pfd?.close() }
+                    }
+                }
+            }
+        } catch (e: SecurityException) {
+            logImageRejection(
+                reasonCode = REASON_OPEN_SECURITY,
+                exceptionClass = e.javaClass.simpleName,
+                sourceAuthority = baseUri.authority,
+                mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_NONE
+            )
+        } catch (e: IOException) {
+            logImageRejection(
+                reasonCode = REASON_OPEN_IO,
+                exceptionClass = e.javaClass.simpleName,
+                sourceAuthority = baseUri.authority,
+                mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_NONE
+            )
+        } catch (t: Throwable) {
+            logImageRejection(
+                reasonCode = REASON_IMPORT_FAIL,
+                exceptionClass = t.javaClass.simpleName.ifBlank { "Throwable" },
+                sourceAuthority = baseUri.authority,
+                mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_NONE
+            )
+        }
+        return emittedCount
+    }
+
+    private fun resolveScreenshotMime(
+        columnMime: String?,
+        itemUri: Uri,
+        displayName: String?,
+        resolver: ContentResolver
+    ): Pair<String, String> {
+        if (ClipboardMonitorPolicy.isConcreteImageMime(columnMime)) {
+            return columnMime!! to ClipboardMonitorPolicy.MIME_SOURCE_DESCRIPTION
+        }
+        val resolverMime = runCatching { resolver.getType(itemUri) }
+            .getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?.lowercase()
+        if (ClipboardMonitorPolicy.isConcreteImageMime(resolverMime)) {
+            return resolverMime!! to ClipboardMonitorPolicy.MIME_SOURCE_RESOLVER
+        }
+        val ext = displayName
+            ?.substringAfterLast('.', missingDelimiterValue = "")
+            ?.lowercase()
+            ?.takeIf { it.isNotBlank() }
+        val extMime = ext?.let { e ->
+            runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(e) }
+                .getOrNull()
+                ?.lowercase()
+                ?: when (e) {
+                    "png" -> "image/png"
+                    "jpg", "jpeg" -> "image/jpeg"
+                    "webp" -> "image/webp"
+                    "heic" -> "image/heic"
+                    "heif" -> "image/heif"
+                    "gif" -> "image/gif"
+                    "bmp" -> "image/bmp"
+                    else -> null
+                }
+        }
+        if (ClipboardMonitorPolicy.isConcreteImageMime(extMime)) {
+            return extMime!! to ClipboardMonitorPolicy.MIME_SOURCE_EXTENSION
+        }
+        if (ClipboardMonitorPolicy.isSupportedImageMime(columnMime)) {
+            return columnMime!! to ClipboardMonitorPolicy.MIME_SOURCE_FALLBACK
+        }
+        if (ClipboardMonitorPolicy.isSupportedImageMime(resolverMime)) {
+            return resolverMime!! to ClipboardMonitorPolicy.MIME_SOURCE_RESOLVER
+        }
+        if (columnMime != null && columnMime.isNotBlank()) {
+            return columnMime to ClipboardMonitorPolicy.MIME_SOURCE_DESCRIPTION
+        }
+        return "image/*" to ClipboardMonitorPolicy.MIME_SOURCE_FALLBACK
+    }
+
     @VisibleForTesting
     internal fun dispatchClipData(clipData: ClipData?, sourcePackageOverride: String? = null) {
         if (clipData == null || clipData.itemCount <= 0) return
 
         val targetCallback: IClipboardMonitorCallback
-        val resolver: ContentResolver?
         synchronized(stateLock) {
             targetCallback = callback ?: return
-            resolver = contentResolverForTesting ?: serviceContext?.contentResolver
         }
 
-        val primaryItem = clipData.getItemAt(0)
-        val uri = primaryItem?.uri
+        val imageItemIndex = ClipboardMonitorPolicy.chooseImageItemIndex(clipData)
+        val candidateItem = if (imageItemIndex >= 0 && imageItemIndex < clipData.itemCount) {
+            clipData.getItemAt(imageItemIndex)
+        } else {
+            null
+        }
+        val uri = candidateItem?.uri
         if (uri != null) {
-            val resolvedMime = ClipboardMonitorPolicy.resolveImageOrClipMimeType(clipData) { targetUri ->
+            val resolver = resolveEffectiveContentResolver()
+            val mimeResolution = ClipboardMonitorPolicy.resolveImageOrClipMimeTypeWithSource(
+                clipData = clipData,
+                itemIndex = imageItemIndex
+            ) { targetUri ->
                 resolver?.getType(targetUri)
             }
+            val resolvedMime = mimeResolution.mimeType
 
             if (ClipboardMonitorPolicy.isSupportedImageMime(resolvedMime)) {
                 val sourcePackage = sourcePackageOverride
@@ -242,6 +586,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                     resolver = resolver,
                     uri = uri,
                     mimeType = resolvedMime!!.trim().lowercase(),
+                    mimeSource = mimeResolution.source,
                     sourcePackage = sourcePackage
                 )
                 return
@@ -249,13 +594,26 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
 
             // If a URI has no text representation (e.g., application/pdf), reject quietly with diagnostic count.
             if (ClipboardMonitorPolicy.extractPlainText(clipData) == null) {
-                rejectedImageCount++
-                Log.d(
-                    TAG,
-                    "Clipboard non-image URI skipped (mime=${resolvedMime ?: "unknown"}, count=$rejectedImageCount)"
+                logImageRejection(
+                    reasonCode = REASON_MIME_UNRESOLVED,
+                    exceptionClass = "none",
+                    sourceAuthority = uri.authority,
+                    mimeSource = mimeResolution.source
                 )
                 return
             }
+        } else if (
+            ClipboardMonitorPolicy.isSupportedImageMime(
+                ClipboardMonitorPolicy.extractMimeTypeFromDescription(clipData)
+            ) && ClipboardMonitorPolicy.extractPlainText(clipData) == null
+        ) {
+            logImageRejection(
+                reasonCode = REASON_NO_IMAGE_ITEM,
+                exceptionClass = "none",
+                sourceAuthority = null,
+                mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_DESCRIPTION
+            )
+            return
         }
 
         val textToEmit: String
@@ -289,11 +647,16 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
         resolver: ContentResolver?,
         uri: Uri,
         mimeType: String,
+        mimeSource: String,
         sourcePackage: String
     ) {
         if (resolver == null) {
-            rejectedImageCount++
-            Log.w(TAG, "Clipboard image rejected: no_resolver (count=$rejectedImageCount)")
+            logImageRejection(
+                reasonCode = REASON_OPEN_IO,
+                exceptionClass = "NullResolver",
+                sourceAuthority = uri.authority,
+                mimeSource = mimeSource
+            )
             return
         }
         val maxBytes = maxImageBytesForTesting
@@ -311,10 +674,11 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
             }
         }
         if (reportedSizeBytes > maxBytes) {
-            rejectedImageCount++
-            Log.w(
-                TAG,
-                "Clipboard image rejected before opening PFD: over_limit (count=$rejectedImageCount)"
+            logImageRejection(
+                reasonCode = REASON_OVERSIZE,
+                exceptionClass = "none",
+                sourceAuthority = uri.authority,
+                mimeSource = mimeSource
             )
             return
         }
@@ -343,20 +707,23 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
 
             var transferPfd: ParcelFileDescriptor? = null
             var shouldRetry = false
-            var failureReason = "unknown"
+            var failureReasonCode = REASON_OPEN_IO
+            var failureExceptionClass = "unknown"
 
             try {
                 transferPfd = resolver.openFileDescriptor(uri, "r")
                 if (transferPfd == null) {
-                    failureReason = "null_pfd"
+                    failureReasonCode = REASON_OPEN_IO
+                    failureExceptionClass = "NullPfd"
                     shouldRetry = true
                 } else {
                     val statSize = runCatching { transferPfd.statSize }.getOrDefault(-1L)
                     if (statSize > maxBytes) {
-                        rejectedImageCount++
-                        Log.w(
-                            TAG,
-                            "Clipboard image rejected before IPC: over_limit (count=$rejectedImageCount)"
+                        logImageRejection(
+                            reasonCode = REASON_OVERSIZE,
+                            exceptionClass = "none",
+                            sourceAuthority = uri.authority,
+                            mimeSource = mimeSource
                         )
                         return
                     }
@@ -383,28 +750,33 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                         stopMonitoring()
                         return
                     } catch (t: Throwable) {
-                        rejectedImageCount++
-                        Log.w(
-                            TAG,
-                            "Image callback failed (${t.javaClass.simpleName}); keeping listener alive (count=$rejectedImageCount)"
+                        logImageRejection(
+                            reasonCode = REASON_IMPORT_FAIL,
+                            exceptionClass = t.javaClass.simpleName.ifBlank { "Throwable" },
+                            sourceAuthority = uri.authority,
+                            mimeSource = mimeSource
                         )
                         return
                     }
                 }
             } catch (e: SecurityException) {
-                failureReason = "SecurityException"
+                failureReasonCode = REASON_OPEN_SECURITY
+                failureExceptionClass = e.javaClass.simpleName
                 shouldRetry = true
             } catch (e: FileNotFoundException) {
-                failureReason = "FileNotFoundException"
+                failureReasonCode = REASON_OPEN_IO
+                failureExceptionClass = e.javaClass.simpleName
                 shouldRetry = true
             } catch (e: IOException) {
-                failureReason = "IOException"
+                failureReasonCode = REASON_OPEN_IO
+                failureExceptionClass = e.javaClass.simpleName
                 shouldRetry = true
             } catch (t: Throwable) {
-                rejectedImageCount++
-                Log.w(
-                    TAG,
-                    "Clipboard image rejected (${t.javaClass.simpleName}, count=$rejectedImageCount)"
+                logImageRejection(
+                    reasonCode = REASON_IMPORT_FAIL,
+                    exceptionClass = t.javaClass.simpleName.ifBlank { "Throwable" },
+                    sourceAuthority = uri.authority,
+                    mimeSource = mimeSource
                 )
                 return
             } finally {
@@ -417,7 +789,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                     val delayMs = delays[attempt]
                     Log.d(
                         TAG,
-                        "Retrying clipboard image open (attempt=${attempt + 2}/$maxAttempts, delayMs=$delayMs, reason=$failureReason)"
+                        "Retrying clipboard image open (attempt=${attempt + 2}/$maxAttempts, delayMs=$delayMs, code=$failureReasonCode, exc=$failureExceptionClass)"
                     )
                     try {
                         sleepForTesting?.invoke(delayMs) ?: Thread.sleep(delayMs)
@@ -425,10 +797,11 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                         return
                     }
                 } else {
-                    rejectedImageCount++
-                    Log.w(
-                        TAG,
-                        "Clipboard image rejected after retries (reason=$failureReason, count=$rejectedImageCount)"
+                    logImageRejection(
+                        reasonCode = failureReasonCode,
+                        exceptionClass = failureExceptionClass,
+                        sourceAuthority = uri.authority,
+                        mimeSource = mimeSource
                     )
                     return
                 }
@@ -640,13 +1013,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
         return when (Process.myUid()) {
             Process.SHELL_UID -> SHELL_PACKAGE_NAME
             0 -> ROOT_CALLING_PACKAGE
-            else -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    serviceContext?.opPackageName ?: serviceContext?.packageName ?: SHELL_PACKAGE_NAME
-                } else {
-                    serviceContext?.packageName ?: SHELL_PACKAGE_NAME
-                }
-            }
+            else -> SHELL_PACKAGE_NAME
         }
     }
 
@@ -706,10 +1073,29 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
     companion object {
         private const val TAG = "CLIPBOARD_MONITOR"
         private const val CLIP_LISTENER_DESCRIPTOR = "android.content.IOnPrimaryClipChangedListener"
-        private const val SHELL_PACKAGE_NAME = "com.android.shell"
+        internal const val SHELL_PACKAGE_NAME = "com.android.shell"
         private const val ROOT_CALLING_PACKAGE = "android"
         private const val PER_USER_RANGE = 100_000
         private const val DEFAULT_DEVICE_ID = 0
         private val DEFAULT_RETRY_DELAYS_MS = listOf(250L, 750L)
+
+        internal const val REASON_NO_IMAGE_ITEM = "no_image_item"
+        internal const val REASON_MIME_UNRESOLVED = "mime_unresolved"
+        internal const val REASON_OPEN_SECURITY = "open_security"
+        internal const val REASON_OPEN_IO = "open_io"
+        internal const val REASON_OVERSIZE = "oversize"
+        internal const val REASON_IMPORT_FAIL = "import_fail"
+        internal const val SCREENSHOT_SOURCE_PACKAGE = "screenshot"
+
+        internal fun isScreenshotMediaRow(
+            relativePath: String?,
+            dataPath: String?,
+            displayName: String?
+        ): Boolean {
+            if (relativePath?.contains("Screenshots", ignoreCase = true) == true) return true
+            if (dataPath?.contains("/Screenshots/", ignoreCase = true) == true) return true
+            if (displayName?.trim()?.startsWith("Screenshot", ignoreCase = true) == true) return true
+            return false
+        }
     }
 }

@@ -9,12 +9,16 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
+import android.database.ContentObserver
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
@@ -29,6 +33,7 @@ import com.example.shizuku.IClipboardMonitor
 import com.example.shizuku.IClipboardMonitorCallback
 import rikka.shizuku.Shizuku
 import java.io.FileInputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Persistent foreground service for continuous system clipboard monitoring via a privileged
@@ -52,6 +57,10 @@ class ClipboardMonitorService : Service() {
             onDisconnected: () -> Unit
         ): Boolean
 
+        fun scanScreenshots(sinceMillis: Long): Int = 0
+
+        fun setOnConnectedListener(onConnected: (() -> Unit)?) {}
+
         fun stopAndUnbind(remove: Boolean = true)
     }
 
@@ -68,6 +77,7 @@ class ClipboardMonitorService : Service() {
         private var remoteMonitor: IClipboardMonitor? = null
         private var activeCallback: IClipboardMonitorCallback? = null
         private var disconnectCallback: (() -> Unit)? = null
+        private var connectedCallback: (() -> Unit)? = null
         private var isBound: Boolean = false
 
         private val serviceConnection = object : ServiceConnection {
@@ -82,6 +92,7 @@ class ClipboardMonitorService : Service() {
                 try {
                     monitor.startMonitoring(callback)
                     SyncLogger.log(SYNC_LOG_TAG, "سرویس رصد کلیپ‌بورد متصل شد")
+                    connectedCallback?.invoke()
                 } catch (_: Throwable) {
                     remoteMonitor = null
                     disconnectCallback?.invoke()
@@ -104,6 +115,10 @@ class ClipboardMonitorService : Service() {
             }
         }
 
+        override fun setOnConnectedListener(onConnected: (() -> Unit)?) {
+            connectedCallback = onConnected
+        }
+
         override fun bindAndStart(
             callback: IClipboardMonitorCallback,
             onDisconnected: () -> Unit
@@ -120,9 +135,15 @@ class ClipboardMonitorService : Service() {
             return bound
         }
 
+        override fun scanScreenshots(sinceMillis: Long): Int {
+            val monitor = remoteMonitor ?: return -1
+            return runCatching { monitor.scanScreenshots(sinceMillis) }.getOrDefault(-1)
+        }
+
         override fun stopAndUnbind(remove: Boolean) {
             activeCallback = null
             disconnectCallback = null
+            connectedCallback = null
             val monitor = remoteMonitor
             remoteMonitor = null
             if (monitor != null) {
@@ -139,12 +160,33 @@ class ClipboardMonitorService : Service() {
 
     private var activeBridge: MonitorBridge? = null
     private var isBinderDeadListenerRegistered: Boolean = false
+    private var isScreenshotPrefListenerRegistered: Boolean = false
+    private var screenshotObserver: ContentObserver? = null
+    private val screenshotScanInFlight = AtomicBoolean(false)
+    private val pendingScreenshotRescan = AtomicBoolean(false)
     private var isStopping: Boolean = false
     private var hasAttemptedRebind: Boolean = false
 
     @VisibleForTesting
     internal var isClipListenerRegistered: Boolean = false
         private set
+
+    @VisibleForTesting
+    internal var isScreenshotObserverRegistered: Boolean = false
+        private set
+
+    @VisibleForTesting
+    internal var screenshotObserverForTesting: ContentObserver?
+        get() = screenshotObserver
+        set(value) {
+            screenshotObserver = value
+        }
+
+    @VisibleForTesting
+    internal var screenshotContentUriForTesting: Uri? = null
+
+    @VisibleForTesting
+    internal var clockMillisForTesting: (() -> Long)? = null
 
     @VisibleForTesting
     internal var clipChangedEventCount: Int = 0
@@ -169,6 +211,27 @@ class ClipboardMonitorService : Service() {
             is java.io.IOException -> "خطای_ورودی_خروجی"
             else -> t.javaClass.simpleName.ifBlank { "خطای_داخلی" }
         }
+    }
+
+    private fun mapImageRejectionCode(t: Throwable): String {
+        return when (t) {
+            is ClipboardMediaTooLargeException -> REASON_OVERSIZE
+            is SecurityException -> REASON_OPEN_SECURITY
+            is java.io.FileNotFoundException, is java.io.IOException -> REASON_OPEN_IO
+            else -> REASON_IMPORT_FAIL
+        }
+    }
+
+    private fun logImageRejection(
+        persianReason: String,
+        reasonCode: String,
+        exceptionClass: String = "none"
+    ) {
+        imageRejectedEventCount++
+        SyncLogger.log(
+            SYNC_LOG_TAG,
+            "رد تصویر کلیپ‌بورد: دلیل=$persianReason، code=$reasonCode، exc=$exceptionClass، authority=none، mimeSource=ipc، شمارنده=$imageRejectedEventCount"
+        )
     }
 
     private val monitorCallback = object : IClipboardMonitorCallback.Stub() {
@@ -205,10 +268,10 @@ class ClipboardMonitorService : Service() {
             var pfdOwnedByAsync = false
             try {
                 if (pfd == null) {
-                    imageRejectedEventCount++
-                    SyncLogger.log(
-                        SYNC_LOG_TAG,
-                        "رد تصویر کلیپ‌بورد: دلیل=نبود_توصیفگر_فایل، شمارنده=$imageRejectedEventCount"
+                    logImageRejection(
+                        persianReason = "نبود_توصیفگر_فایل",
+                        reasonCode = REASON_OPEN_IO,
+                        exceptionClass = "NullPfd"
                     )
                     return
                 }
@@ -218,18 +281,16 @@ class ClipboardMonitorService : Service() {
                 }
                 val cleanMime = mimeType?.trim().orEmpty()
                 if (!ClipboardMonitorPolicy.isSupportedImageMime(cleanMime)) {
-                    imageRejectedEventCount++
-                    SyncLogger.log(
-                        SYNC_LOG_TAG,
-                        "رد تصویر کلیپ‌بورد: دلیل=نوع_نامعتبر، شمارنده=$imageRejectedEventCount"
+                    logImageRejection(
+                        persianReason = "نوع_نامعتبر",
+                        reasonCode = REASON_MIME_UNRESOLVED
                     )
                     return
                 }
                 if (sizeBytes > ClipboardMediaStorage.MAX_IMAGE_BYTES) {
-                    imageRejectedEventCount++
-                    SyncLogger.log(
-                        SYNC_LOG_TAG,
-                        "رد تصویر کلیپ‌بورد: دلیل=حجم_بیش_از_سقف، شمارنده=$imageRejectedEventCount"
+                    logImageRejection(
+                        persianReason = "حجم_بیش_از_سقف",
+                        reasonCode = REASON_OVERSIZE
                     )
                     return
                 }
@@ -241,10 +302,9 @@ class ClipboardMonitorService : Service() {
                     var stream: FileInputStream? = null
                     try {
                         if (isStopping || !isMonitorEnabled(this@ClipboardMonitorService)) {
-                            imageRejectedEventCount++
-                            SyncLogger.log(
-                                SYNC_LOG_TAG,
-                                "رد تصویر کلیپ‌بورد: دلیل=غیرفعال_بودن_رصد، شمارنده=$imageRejectedEventCount"
+                            logImageRejection(
+                                persianReason = "غیرفعال_بودن_رصد",
+                                reasonCode = REASON_IMPORT_FAIL
                             )
                             return@launchTrackedMonitorIo
                         }
@@ -258,10 +318,9 @@ class ClipboardMonitorService : Service() {
                         )
                         if (imported.sizeBytes <= 0L) {
                             runCatching { ClipboardMediaStorage.delete(this@ClipboardMonitorService, imported.storageName) }
-                            imageRejectedEventCount++
-                            SyncLogger.log(
-                                SYNC_LOG_TAG,
-                                "رد تصویر کلیپ‌بورد: دلیل=فایل_خالی، شمارنده=$imageRejectedEventCount"
+                            logImageRejection(
+                                persianReason = "فایل_خالی",
+                                reasonCode = REASON_IMPORT_FAIL
                             )
                             return@launchTrackedMonitorIo
                         }
@@ -290,20 +349,20 @@ class ClipboardMonitorService : Service() {
                             Log.d(TAG, "Clipboard image recorded (count=$imageReceivedEventCount, bytes=${imported.sizeBytes})")
                         } else {
                             runCatching { ClipboardMediaStorage.delete(this@ClipboardMonitorService, imported.storageName) }
-                            imageRejectedEventCount++
-                            SyncLogger.log(
-                                SYNC_LOG_TAG,
-                                "رد تصویر کلیپ‌بورد: دلیل=ثبت_ناموفق، شمارنده=$imageRejectedEventCount"
+                            logImageRejection(
+                                persianReason = "ثبت_ناموفق",
+                                reasonCode = REASON_IMPORT_FAIL
                             )
                         }
                     } catch (t: Throwable) {
-                        imageRejectedEventCount++
                         val reason = sanitizeImageRejectionReason(t)
-                        SyncLogger.log(
-                            SYNC_LOG_TAG,
-                            "رد تصویر کلیپ‌بورد: دلیل=$reason، شمارنده=$imageRejectedEventCount"
+                        val code = mapImageRejectionCode(t)
+                        logImageRejection(
+                            persianReason = reason,
+                            reasonCode = code,
+                            exceptionClass = t.javaClass.simpleName.ifBlank { "Throwable" }
                         )
-                        Log.w(TAG, "Clipboard image rejected: $reason (count=$imageRejectedEventCount)")
+                        Log.w(TAG, "Clipboard image rejected: $reason (code=$code, count=$imageRejectedEventCount)")
                     } finally {
                         runCatching { stream?.close() }
                         runCatching { pfd.close() }
@@ -311,18 +370,72 @@ class ClipboardMonitorService : Service() {
                 }
             } catch (t: Throwable) {
                 pfdOwnedByAsync = false
-                imageRejectedEventCount++
                 val reason = sanitizeImageRejectionReason(t)
+                val code = mapImageRejectionCode(t)
                 runCatching {
-                    SyncLogger.log(
-                        SYNC_LOG_TAG,
-                        "رد تصویر کلیپ‌بورد: دلیل=$reason، شمارنده=$imageRejectedEventCount"
+                    logImageRejection(
+                        persianReason = reason,
+                        reasonCode = code,
+                        exceptionClass = t.javaClass.simpleName.ifBlank { "Throwable" }
                     )
                 }
-                Log.w(TAG, "Clipboard image callback error isolated: $reason (count=$imageRejectedEventCount)")
+                Log.w(TAG, "Clipboard image callback error isolated: $reason (code=$code, count=$imageRejectedEventCount)")
             } finally {
                 if (!pfdOwnedByAsync) {
                     runCatching { pfd?.close() }
+                }
+            }
+        }
+
+        override fun onDiagnosticEvent(
+            code: String?,
+            exceptionClass: String?,
+            authority: String?,
+            mimeSource: String?
+        ) {
+            try {
+                val safeCode = sanitizeDiagnosticToken(code)
+                val safeExc = sanitizeDiagnosticToken(exceptionClass)
+                val safeAuthority = sanitizeDiagnosticAuthority(authority)
+                val safeMimeSource = sanitizeDiagnosticToken(mimeSource)
+                SyncLogger.log(
+                    SYNC_LOG_TAG,
+                    "تشخیص رد تصویر کلیپ‌بورد: code=$safeCode، exc=$safeExc، authority=$safeAuthority، mimeSource=$safeMimeSource"
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "Diagnostic event callback error isolated (${t.javaClass.simpleName})")
+            }
+        }
+    }
+
+    private fun sanitizeDiagnosticToken(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return "none"
+        return if (trimmed.all { it.isLetterOrDigit() || it == '_' || it == '-' || it == '.' }) {
+            trimmed
+        } else {
+            "none"
+        }
+    }
+
+    private fun sanitizeDiagnosticAuthority(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\n')) {
+            return "none"
+        }
+        return trimmed
+    }
+
+    private val screenshotPrefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == PREF_CLIPBOARD_MONITOR_SCREENSHOTS_ENABLED) {
+            mainHandler.post {
+                if (isStopping || !isMonitorEnabled(this) || !ShizukuHelper.isFullyReady(this)) {
+                    unregisterScreenshotObserver()
+                } else if (isScreenshotWatchEnabled(this)) {
+                    registerScreenshotObserverIfNeeded()
+                    triggerScreenshotScan()
+                } else {
+                    unregisterScreenshotObserver()
                 }
             }
         }
@@ -366,12 +479,16 @@ class ClipboardMonitorService : Service() {
 
         startMonitorForeground()
         registerBinderDeadListenerIfNeeded()
+        registerScreenshotPrefListenerIfNeeded()
 
         if (!bindBridgeIfNeeded()) {
             handleBridgeDisconnected()
             if (isStopping) {
                 return START_NOT_STICKY
             }
+        } else {
+            registerScreenshotObserverIfNeeded()
+            triggerScreenshotScan()
         }
 
         return START_STICKY
@@ -380,6 +497,7 @@ class ClipboardMonitorService : Service() {
     override fun onDestroy() {
         isRunning = false
         isStopping = true
+        unregisterScreenshotPrefListenerIfNeeded()
         cleanupBridgeAndListeners()
         super.onDestroy()
     }
@@ -406,6 +524,15 @@ class ClipboardMonitorService : Service() {
         val bridge = activeBridge ?: (bridgeFactoryForTesting?.invoke(this) ?: RealShizukuMonitorBridge(this))
             .also { activeBridge = it }
 
+        bridge.setOnConnectedListener {
+            mainHandler.post {
+                if (!isStopping) {
+                    registerScreenshotObserverIfNeeded()
+                    triggerScreenshotScan()
+                }
+            }
+        }
+
         val started = runCatching {
             bridge.bindAndStart(monitorCallback) {
                 mainHandler.post { handleBridgeDisconnected() }
@@ -431,6 +558,7 @@ class ClipboardMonitorService : Service() {
             return
         }
 
+        unregisterScreenshotObserver()
         activeBridge?.stopAndUnbind(remove = true)
         activeBridge = null
         isClipListenerRegistered = false
@@ -440,6 +568,8 @@ class ClipboardMonitorService : Service() {
             Log.w(TAG, "Clipboard monitor bridge disconnected; attempting one rebind")
             SyncLogger.log(SYNC_LOG_TAG, "تلاش مجدد برای اتصال به سرویس رصد کلیپ‌بورد")
             if (bindBridgeIfNeeded()) {
+                registerScreenshotObserverIfNeeded()
+                triggerScreenshotScan()
                 return
             }
         }
@@ -462,12 +592,108 @@ class ClipboardMonitorService : Service() {
         isBinderDeadListenerRegistered = false
     }
 
+    private fun registerScreenshotPrefListenerIfNeeded() {
+        if (isScreenshotPrefListenerRegistered) return
+        applicationContext
+            .getSharedPreferences(ClipboardVaultManager.PREFS_NAME, Context.MODE_PRIVATE)
+            .registerOnSharedPreferenceChangeListener(screenshotPrefListener)
+        isScreenshotPrefListenerRegistered = true
+    }
+
+    private fun unregisterScreenshotPrefListenerIfNeeded() {
+        if (!isScreenshotPrefListenerRegistered) return
+        runCatching {
+            applicationContext
+                .getSharedPreferences(ClipboardVaultManager.PREFS_NAME, Context.MODE_PRIVATE)
+                .unregisterOnSharedPreferenceChangeListener(screenshotPrefListener)
+        }
+        isScreenshotPrefListenerRegistered = false
+    }
+
+    private fun registerScreenshotObserverIfNeeded() {
+        if (isStopping) return
+        if (!isMonitorEnabled(this) || !isScreenshotWatchEnabled(this) || !ShizukuHelper.isFullyReady(this)) {
+            unregisterScreenshotObserver()
+            return
+        }
+        if (isScreenshotObserverRegistered && screenshotObserver != null) return
+        val observer = object : ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean) {
+                onChange(selfChange, null)
+            }
+
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                triggerScreenshotScan()
+            }
+        }
+        val targetUri = screenshotContentUriForTesting ?: MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val registered = runCatching {
+            contentResolver.registerContentObserver(targetUri, true, observer)
+            true
+        }.getOrDefault(false)
+        if (registered) {
+            screenshotObserver = observer
+            isScreenshotObserverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenshotObserver() {
+        val observer = screenshotObserver
+        screenshotObserver = null
+        isScreenshotObserverRegistered = false
+        if (observer != null) {
+            runCatching { contentResolver.unregisterContentObserver(observer) }
+        }
+    }
+
+    @VisibleForTesting
+    internal fun triggerScreenshotScan() {
+        if (isStopping) return
+        if (!isMonitorEnabled(this) || !isScreenshotWatchEnabled(this) || !ShizukuHelper.isFullyReady(this)) {
+            return
+        }
+        val bridge = activeBridge ?: return
+        if (!screenshotScanInFlight.compareAndSet(false, true)) {
+            pendingScreenshotRescan.set(true)
+            return
+        }
+        ClipboardVaultManager.launchTrackedMonitorIo {
+            try {
+                do {
+                    pendingScreenshotRescan.set(false)
+                    if (isStopping || !isMonitorEnabled(this@ClipboardMonitorService) || !isScreenshotWatchEnabled(this@ClipboardMonitorService)) {
+                        break
+                    }
+                    val currentBridge = activeBridge ?: break
+                    val scanStartedMillis = clockMillisForTesting?.invoke() ?: System.currentTimeMillis()
+                    val sinceMillis = getLastScreenshotScanMillis(this@ClipboardMonitorService, scanStartedMillis)
+                    val scannedCount = runCatching { currentBridge.scanScreenshots(sinceMillis) }.getOrDefault(-1)
+                    if (scannedCount >= 0) {
+                        setLastScreenshotScanMillis(
+                            this@ClipboardMonitorService,
+                            maxOf(sinceMillis, scanStartedMillis)
+                        )
+                        if (scannedCount > 0) {
+                            SyncLogger.log(
+                                SYNC_LOG_TAG,
+                                "اسکن اسکرین‌شات‌ها انجام شد (تعداد=$scannedCount)"
+                            )
+                        }
+                    }
+                } while (pendingScreenshotRescan.get() && !isStopping)
+            } finally {
+                screenshotScanInFlight.set(false)
+            }
+        }
+    }
+
     @VisibleForTesting
     internal fun triggerBinderDeadForTesting() {
         binderDeadListener.onBinderDead()
     }
 
     private fun cleanupBridgeAndListeners() {
+        unregisterScreenshotObserver()
         activeBridge?.stopAndUnbind(remove = true)
         activeBridge = null
         isClipListenerRegistered = false
@@ -506,6 +732,15 @@ class ClipboardMonitorService : Service() {
 
         const val PREF_CLIPBOARD_MONITOR_ENABLED = "clipboard_monitor_enabled"
         const val DEFAULT_CLIPBOARD_MONITOR_ENABLED = false
+        const val PREF_CLIPBOARD_MONITOR_SCREENSHOTS_ENABLED = "clipboard_monitor_screenshots_enabled"
+        const val DEFAULT_CLIPBOARD_MONITOR_SCREENSHOTS_ENABLED = true
+        const val PREF_LAST_SCREENSHOT_SCAN_MILLIS = "clipboard_monitor_last_screenshot_scan_ms"
+
+        private const val REASON_MIME_UNRESOLVED = "mime_unresolved"
+        private const val REASON_OPEN_SECURITY = "open_security"
+        private const val REASON_OPEN_IO = "open_io"
+        private const val REASON_OVERSIZE = "oversize"
+        private const val REASON_IMPORT_FAIL = "import_fail"
 
         private const val REQUEST_CODE_STOP = 4203
         private const val REQUEST_CODE_OPEN_APP = 4204
@@ -529,6 +764,44 @@ class ClipboardMonitorService : Service() {
                 .getSharedPreferences(ClipboardVaultManager.PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(PREF_CLIPBOARD_MONITOR_ENABLED, enabled)
+                .apply()
+        }
+
+        fun isScreenshotWatchEnabled(context: Context): Boolean {
+            return context.applicationContext
+                .getSharedPreferences(ClipboardVaultManager.PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(
+                    PREF_CLIPBOARD_MONITOR_SCREENSHOTS_ENABLED,
+                    DEFAULT_CLIPBOARD_MONITOR_SCREENSHOTS_ENABLED
+                )
+        }
+
+        fun setScreenshotWatchEnabled(context: Context, enabled: Boolean) {
+            context.applicationContext
+                .getSharedPreferences(ClipboardVaultManager.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_CLIPBOARD_MONITOR_SCREENSHOTS_ENABLED, enabled)
+                .apply()
+        }
+
+        fun getLastScreenshotScanMillis(
+            context: Context,
+            fallbackNowMillis: Long = System.currentTimeMillis()
+        ): Long {
+            val prefs = context.applicationContext
+                .getSharedPreferences(ClipboardVaultManager.PREFS_NAME, Context.MODE_PRIVATE)
+            if (!prefs.contains(PREF_LAST_SCREENSHOT_SCAN_MILLIS)) {
+                prefs.edit().putLong(PREF_LAST_SCREENSHOT_SCAN_MILLIS, fallbackNowMillis).apply()
+                return fallbackNowMillis
+            }
+            return prefs.getLong(PREF_LAST_SCREENSHOT_SCAN_MILLIS, fallbackNowMillis)
+        }
+
+        fun setLastScreenshotScanMillis(context: Context, millis: Long) {
+            context.applicationContext
+                .getSharedPreferences(ClipboardVaultManager.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(PREF_LAST_SCREENSHOT_SCAN_MILLIS, millis)
                 .apply()
         }
 

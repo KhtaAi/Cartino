@@ -255,6 +255,9 @@ fun SecuritySettingsScreen(
     var isClipboardMonitorEnabled by remember(context) {
         mutableStateOf(ClipboardMonitorService.isMonitorEnabled(context))
     }
+    var isScreenshotWatchEnabled by remember(context) {
+        mutableStateOf(ClipboardMonitorService.isScreenshotWatchEnabled(context))
+    }
     var isShizukuAvailable by remember(context) {
         mutableStateOf(ShizukuHelper.isShizukuAvailable(context))
     }
@@ -350,14 +353,19 @@ fun SecuritySettingsScreen(
 
     DisposableEffect(context, prefs) {
         val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == ClipboardMonitorService.PREF_CLIPBOARD_MONITOR_ENABLED) {
-                val enabledNow = ClipboardMonitorService.isMonitorEnabled(context)
-                isClipboardMonitorEnabled = enabledNow
-                isMonitorServiceRunning = ClipboardMonitorService.isRunning
-                if (!enabledNow) {
-                    pendingMonitorServiceStart = false
-                } else {
-                    monitorBlockedStatus = null
+            when (key) {
+                ClipboardMonitorService.PREF_CLIPBOARD_MONITOR_ENABLED -> {
+                    val enabledNow = ClipboardMonitorService.isMonitorEnabled(context)
+                    isClipboardMonitorEnabled = enabledNow
+                    isMonitorServiceRunning = ClipboardMonitorService.isRunning
+                    if (!enabledNow) {
+                        pendingMonitorServiceStart = false
+                    } else {
+                        monitorBlockedStatus = null
+                    }
+                }
+                ClipboardMonitorService.PREF_CLIPBOARD_MONITOR_SCREENSHOTS_ENABLED -> {
+                    isScreenshotWatchEnabled = ClipboardMonitorService.isScreenshotWatchEnabled(context)
                 }
             }
         }
@@ -398,10 +406,12 @@ fun SecuritySettingsScreen(
         isIgnoringBattery = ReminderReliabilityHelper.isIgnoringBatteryOptimizations(context)
         areNotificationsEnabled = ReminderReliabilityHelper.areNotificationsEnabled(context)
         val enabledNow = ClipboardMonitorService.isMonitorEnabled(context)
+        val screenshotsEnabledNow = ClipboardMonitorService.isScreenshotWatchEnabled(context)
         val availableNow = ShizukuHelper.isShizukuAvailable(context)
         val permissionNow = availableNow && ShizukuHelper.hasShizukuPermission(context)
         val runningNow = ClipboardMonitorService.isRunning
         isClipboardMonitorEnabled = enabledNow
+        isScreenshotWatchEnabled = screenshotsEnabledNow
         isShizukuAvailable = availableNow
         hasShizukuPermission = permissionNow
         isMonitorServiceRunning = runningNow
@@ -847,12 +857,12 @@ fun SecuritySettingsScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "خواندن کلیپ سیستم هنگام باز شدن اپ",
+                        text = "خواندن کلیپ هنگام باز شدن اپ (پشتیبان)",
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp
                     )
                     Text(
-                        text = "به‌دلیل محدودیت اندروید، فقط آخرین متن کپی‌شده هنگام باز شدن اپ و پس از احراز هویت ثبت می‌شود؛ ثبت پیوسته در پس‌زمینه ممکن نیست.",
+                        text = "فقط وقتی رصد پیوسته خاموش یا Shizuku ناآماده است، آخرین متن یا تصویر کپی‌شده هنگام باز شدن اپ و پس از احراز هویت ثبت می‌شود.",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -915,6 +925,37 @@ fun SecuritySettingsScreen(
                             }
                         },
                         modifier = Modifier.testTag("clipboard_monitor_switch")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp)
+                        .testTag("clipboard_monitor_screenshots_row"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "ثبت خودکار اسکرین‌شات‌ها",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
+                        )
+                        Text(
+                            text = "ثبت اسکرین‌شات‌های جدید در کپی‌های اخیر (فقط هنگام فعال بودن رصد پیوسته)",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = isScreenshotWatchEnabled,
+                        onCheckedChange = { enabled ->
+                            ClipboardMonitorService.setScreenshotWatchEnabled(context, enabled)
+                            isScreenshotWatchEnabled = enabled
+                        },
+                        modifier = Modifier.testTag("clipboard_monitor_screenshots_switch")
                     )
                 }
 

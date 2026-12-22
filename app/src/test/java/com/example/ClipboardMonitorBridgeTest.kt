@@ -323,6 +323,13 @@ class ClipboardMonitorBridgeTest {
                 sizeBytes: Long,
                 sourcePackage: String?
             ) = Unit
+
+            override fun onDiagnosticEvent(
+                code: String?,
+                exceptionClass: String?,
+                authority: String?,
+                mimeSource: String?
+            ) = Unit
         }
         val callbackField = ClipboardMonitorUserService::class.java.getDeclaredField("callback")
         callbackField.isAccessible = true

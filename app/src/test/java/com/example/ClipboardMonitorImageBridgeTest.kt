@@ -263,6 +263,13 @@ class ClipboardMonitorImageBridgeTest {
                         )
                     )
                 }
+
+                override fun onDiagnosticEvent(
+                    code: String?,
+                    exceptionClass: String?,
+                    authority: String?,
+                    mimeSource: String?
+                ) = Unit
             }
         )
 
@@ -317,6 +324,13 @@ class ClipboardMonitorImageBridgeTest {
                         ReceivedImageCall(ByteArray(0), mimeType, sizeBytes, sourcePackage)
                     )
                 }
+
+                override fun onDiagnosticEvent(
+                    code: String?,
+                    exceptionClass: String?,
+                    authority: String?,
+                    mimeSource: String?
+                ) = Unit
             }
         )
 
@@ -357,6 +371,13 @@ class ClipboardMonitorImageBridgeTest {
                 ) {
                     imageCallbacks++
                 }
+
+                override fun onDiagnosticEvent(
+                    code: String?,
+                    exceptionClass: String?,
+                    authority: String?,
+                    mimeSource: String?
+                ) = Unit
             }
         )
 
