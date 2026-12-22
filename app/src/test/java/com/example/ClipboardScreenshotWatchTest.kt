@@ -192,10 +192,6 @@ class ClipboardScreenshotWatchTest {
                 override fun onTraceEvent(line: String?) {
                     callback.onTraceEvent(line)
                 }
-
-                override fun onImageClipPending(uriString: String?, mimeType: String?) {
-                    callback.onImageClipPending(uriString, mimeType)
-                }
             }
             val field = ClipboardMonitorUserService::class.java.getDeclaredField("callback")
             field.isAccessible = true
@@ -369,7 +365,6 @@ class ClipboardScreenshotWatchTest {
                 override fun onTraceEvent(line: String?) {
                     if (line != null) traceLines.add(line)
                 }
-                override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
             }
         )
 
@@ -498,16 +493,9 @@ class ClipboardScreenshotWatchTest {
     }
 
     @Test
-    fun readOnOpenHooks_alwaysReadWhenPrefEnabledEvenIfMonitorActive_andSkipWhenPrefDisabled(): Unit = runBlocking {
+    fun readOnOpenHooks_alwaysReadTextWhenPrefEnabledEvenIfMonitorActive_ignoreImages_andSkipWhenPrefDisabled(): Unit = runBlocking {
         val now = 1_000_000_000L
-        val authority = "com.example.test.mediastore.fallback"
-        val provider = Robolectric.buildContentProvider(FakeMediaStoreProvider::class.java)
-            .create(authority)
-            .get()
-        val imgBytes = Random(55).nextBytes(2048)
-        val imgFile = File(tempDir, "fallback.png").apply { writeBytes(imgBytes) }
-        val imgUri = Uri.parse("content://$authority/clip/fallback.png")
-        provider.clipEntries[imgUri.toString()] = imgFile to null
+        val imgUri = Uri.parse("content://com.example.test.mediastore.fallback/clip/fallback.png")
 
         // Insert expired recent row to prove TTL sweep still runs
         val expiredId = "expired-row"
@@ -522,7 +510,7 @@ class ClipboardScreenshotWatchTest {
             )
         )
 
-        // Part A: Pref ON + Monitor enabled + Shizuku ready -> D1: still reads text and image (TTL sweep also runs)
+        // Part A: Pref ON + Monitor enabled + Shizuku ready -> reads text (TTL sweep also runs), ignores image clips
         installFakeShizukuBackend(ready = true)
         ClipboardMonitorService.setMonitorEnabled(application, true)
         ClipboardVaultManager.setReadSystemClipboardOnOpenEnabled(application, true)
@@ -530,30 +518,27 @@ class ClipboardScreenshotWatchTest {
         systemClipboard.setPrimaryClip(ClipData.newPlainText("txt", "read-even-when-active"))
         ClipboardVaultManager.onAppResumedUnlocked(application, nowMillis = now).join()
 
+        // Image clip on clipboard must not create a recent item on text read-on-open
         systemClipboard.setPrimaryClip(ClipData(ClipDescription("img", arrayOf("image/png")), ClipData.Item(imgUri)))
-        ClipboardVaultManager.onAppResumedUnlockedForImage(application, nowMillis = now + 1000L).join()
+        ClipboardVaultManager.onAppResumedUnlocked(application, nowMillis = now + 1000L).join()
 
         val recentsWhenActive = ClipboardVaultManager.observeRecentItems(application).first()
-        assertEquals(2, recentsWhenActive.size)
+        assertEquals(1, recentsWhenActive.size)
         assertTrue(recentsWhenActive.any { !it.isImage && it.content == "read-even-when-active" })
-        assertTrue(recentsWhenActive.any { it.isImage })
+        assertFalse(recentsWhenActive.any { it.isImage })
 
-        // Re-reading the exact same text and image should not create duplicates
+        // Re-reading the exact same text should not create duplicates
         systemClipboard.setPrimaryClip(ClipData.newPlainText("txt", "read-even-when-active"))
         ClipboardVaultManager.onAppResumedUnlocked(application, nowMillis = now + 2000L).join()
-        systemClipboard.setPrimaryClip(ClipData(ClipDescription("img", arrayOf("image/png")), ClipData.Item(imgUri)))
-        ClipboardVaultManager.onAppResumedUnlockedForImage(application, nowMillis = now + 3000L).join()
-        assertEquals(2, db.clipboardDao().countRecentItems())
+        assertEquals(1, db.clipboardDao().countRecentItems())
 
-        // Part B: Pref OFF -> skips reading system clipboard for both text and image
+        // Part B: Pref OFF -> skips reading system clipboard text
         ClipboardVaultManager.setReadSystemClipboardOnOpenEnabled(application, false)
         systemClipboard.setPrimaryClip(ClipData.newPlainText("txt", "skip-when-pref-off"))
         ClipboardVaultManager.onAppResumedUnlocked(application, nowMillis = now + 4000L).join()
-        systemClipboard.setPrimaryClip(ClipData(ClipDescription("img", arrayOf("image/png")), ClipData.Item(imgUri)))
-        ClipboardVaultManager.onAppResumedUnlockedForImage(application, nowMillis = now + 5000L).join()
 
         val recentsAfterPrefOff = ClipboardVaultManager.observeRecentItems(application).first()
-        assertEquals(2, recentsAfterPrefOff.size)
+        assertEquals(1, recentsAfterPrefOff.size)
         assertFalse(recentsAfterPrefOff.any { it.content == "skip-when-pref-off" })
     }
 
@@ -564,66 +549,7 @@ class ClipboardScreenshotWatchTest {
         ClipboardMonitorService.setScreenshotWatchEnabled(application, false)
 
         val authority = "com.example.test.mediastore.diag"
-        val provider = Robolectric.buildContentProvider(FakeMediaStoreProvider::class.java)
-            .create(authority)
-            .get()
-
         val secretFilename = "secret_bank_receipt.png"
-        val deniedUri = Uri.parse("content://$authority/private/$secretFilename")
-        val dummyFile = File(tempDir, secretFilename).apply { writeBytes(Random(77).nextBytes(512)) }
-        provider.clipEntries[deniedUri.toString()] = dummyFile to SecurityException("denied")
-
-        val userService = ClipboardMonitorUserService(application).apply {
-            retryDelaysMsForTesting = listOf(0L)
-            sleepForTesting = {}
-        }
-        val bridge = UserServiceBridge(userService, tempDir)
-        ClipboardMonitorService.bridgeFactoryForTesting = { bridge }
-
-        val controller = Robolectric.buildService(ClipboardMonitorService::class.java).create()
-        controller.get().onStartCommand(Intent(application, ClipboardMonitorService::class.java), 0, 1)
-
-        userService.dispatchClipData(
-            ClipData(ClipDescription("denied", arrayOf("image/png")), ClipData.Item(deniedUri))
-        )
-
-        val logs = SyncLogger.getAllLogsText()
-        assertTrue(logs.contains("[CLIPBOARD_MONITOR]"))
-        assertTrue(logs.contains("code=open_security"))
-        assertTrue(logs.contains("exc=SecurityException"))
-        assertTrue(logs.contains("authority=$authority"))
-        assertTrue(logs.contains("mimeSource=description"))
-        assertFalse(logs.contains(secretFilename))
-        assertFalse(logs.contains("/private/"))
-
-        // Verify service-side sanitization strips unsafe authority containing path
-        bridge.callback!!.onDiagnosticEvent("open_io", "IOException", "bad/authority/secret.png", "resolver")
-        val updatedLogs = SyncLogger.getAllLogsText()
-        assertTrue(updatedLogs.contains("code=open_io"))
-        assertTrue(updatedLogs.contains("authority=none"))
-        assertFalse(updatedLogs.contains("secret.png"))
-
-        controller.destroy()
-    }
-
-    @Test
-    fun pendingImageClip_importedOnForegroundResumeAndCleared_andKeptOnSecurityException(): Unit = runBlocking {
-        ClipboardMonitorTrace.clear()
-        installFakeShizukuBackend(ready = true)
-        ClipboardMonitorService.setMonitorEnabled(application, true)
-        ClipboardMonitorService.setScreenshotWatchEnabled(application, false)
-        // Even if read-on-open toggle is OFF, pending clip should still be imported on resume
-        ClipboardVaultManager.setReadSystemClipboardOnOpenEnabled(application, false)
-
-        val authority = "com.example.test.pending.provider"
-        val provider = Robolectric.buildContentProvider(FakeMediaStoreProvider::class.java)
-            .create(authority)
-            .get()
-
-        val secretFileName = "secret_web_copy_88.png"
-        val pendingUri = Uri.parse("content://$authority/private/$secretFileName")
-        val imgBytes = Random(2027).nextBytes(3072)
-        val imgFile = File(tempDir, secretFileName).apply { writeBytes(imgBytes) }
 
         val userService = ClipboardMonitorUserService(application)
         val bridge = UserServiceBridge(userService, tempDir)
@@ -632,43 +558,23 @@ class ClipboardScreenshotWatchTest {
         val controller = Robolectric.buildService(ClipboardMonitorService::class.java).create()
         controller.get().onStartCommand(Intent(application, ClipboardMonitorService::class.java), 0, 1)
 
-        // UserService notifies app of pending FileProvider clip
-        bridge.callback!!.onImageClipPending(pendingUri.toString(), "image/png")
-        val savedPending = ClipboardMonitorService.getPendingImageClip(application)
-        assertEquals(pendingUri.toString(), savedPending?.uriString)
-        assertEquals("image/png", savedPending?.mimeType)
+        bridge.callback!!.onDiagnosticEvent("open_security", "SecurityException", authority, "extension")
 
-        // 1) Foreground resume hits SecurityException -> pending MUST be kept
-        provider.clipEntries[pendingUri.toString()] = imgFile to SecurityException("not yet granted")
-        systemClipboard.setPrimaryClip(ClipData(ClipDescription("web", arrayOf("image/png")), ClipData.Item(pendingUri)))
-        ClipboardVaultManager.onAppResumedUnlockedForImage(application, nowMillis = 200_000L).join()
+        val logs = SyncLogger.getAllLogsText()
+        assertTrue(logs.contains("[CLIPBOARD_MONITOR]"))
+        assertTrue(logs.contains("code=open_security"))
+        assertTrue(logs.contains("exc=SecurityException"))
+        assertTrue(logs.contains("authority=$authority"))
+        assertTrue(logs.contains("mimeSource=extension"))
+        assertFalse(logs.contains(secretFilename))
+        assertFalse(logs.contains("/private/"))
 
-        assertEquals(0, db.clipboardDao().countRecentItems())
-        assertEquals(pendingUri.toString(), ClipboardMonitorService.getPendingImageClip(application)?.uriString)
-
-        // 2) Next foreground resume succeeds -> imports exact bytes and clears pending
-        provider.clipEntries[pendingUri.toString()] = imgFile to null
-        ClipboardVaultManager.onAppResumedUnlockedForImage(application, nowMillis = 205_000L).join()
-
-        assertEquals(null, ClipboardMonitorService.getPendingImageClip(application))
-        val recents = ClipboardVaultManager.observeRecentItems(application).first()
-        assertEquals(1, recents.size)
-        val stored = recents.single()
-        assertTrue(stored.isImage)
-        assertEquals("image/png", stored.mimeType)
-        val decrypted = ClipboardMediaStorage.openDecryptedInputStream(application, stored.storageName!!).use {
-            it.readBytes()
-        }
-        assertArrayEquals(imgBytes, decrypted)
-        assertTrue(provider.openedPfds.all { it.closed })
-
-        val dump = ClipboardMonitorTrace.dump()
-        assertTrue("Expected app.pending.recv in trace:\n$dump", dump.contains("app.pending.recv auth=$authority"))
-        assertTrue("Expected app.foreground.import fail in trace:\n$dump", dump.contains("app.foreground.import fail"))
-        assertTrue("Expected exc=SecurityException in trace:\n$dump", dump.contains("exc=SecurityException"))
-        assertTrue("Expected app.foreground.import ok in trace:\n$dump", dump.contains("app.foreground.import ok"))
-        assertFalse(dump.contains(secretFileName))
-        assertFalse(dump.contains("/private/"))
+        // Verify service-side sanitization strips unsafe authority containing path
+        bridge.callback!!.onDiagnosticEvent("open_io", "IOException", "bad/authority/secret.png", "extension")
+        val updatedLogs = SyncLogger.getAllLogsText()
+        assertTrue(updatedLogs.contains("code=open_io"))
+        assertTrue(updatedLogs.contains("authority=none"))
+        assertFalse(updatedLogs.contains("secret.png"))
 
         controller.destroy()
     }

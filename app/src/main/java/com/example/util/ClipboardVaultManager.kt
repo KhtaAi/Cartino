@@ -4,13 +4,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
-import android.os.ParcelFileDescriptor
 import android.webkit.MimeTypeMap
 import com.example.data.local.CartinoDatabase
 import com.example.data.local.ClipboardDao
 import com.example.data.model.ClipboardGroup
 import com.example.data.model.ClipboardItem
-import com.example.shizuku.ClipboardMonitorPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -22,7 +20,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.FileInputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
@@ -42,11 +39,13 @@ object ClipboardVaultManager {
     const val PREF_CAPTURE_IN_APP_COPIES = "clipboard_capture_in_app_copies"
     const val PREF_READ_SYSTEM_CLIPBOARD_ON_OPEN = "clipboard_read_system_on_open"
     const val PREF_RECENT_MAX_COUNT = "clipboard_recent_max_count"
+    const val PREF_RECENT_IMAGE_MAX_COUNT = "clipboard_recent_image_max_count"
     const val PREF_RECENT_TTL_HOURS = "clipboard_recent_ttl_hours"
 
     const val DEFAULT_CAPTURE_IN_APP_COPIES = true
     const val DEFAULT_READ_SYSTEM_CLIPBOARD_ON_OPEN = true
     const val DEFAULT_RECENT_MAX_COUNT = 25
+    const val DEFAULT_RECENT_IMAGE_MAX_COUNT = 30
     const val DEFAULT_RECENT_TTL_HOURS = 24
     const val HOUR_MILLIS = 3_600_000L
 
@@ -68,7 +67,7 @@ object ClipboardVaultManager {
 
     internal suspend fun awaitPendingJobsForTesting() {
         while (true) {
-            val pending = activeAsyncJobs.toList()
+            val pending = activeAsyncJobs.toTypedArray()
             if (pending.isEmpty()) break
             pending.forEach { it.join() }
         }
@@ -113,6 +112,16 @@ object ClipboardVaultManager {
     fun setRecentMaxCount(context: Context, maxCount: Int) {
         val valid = maxCount.coerceAtLeast(1)
         prefs(context).edit().putInt(PREF_RECENT_MAX_COUNT, valid).apply()
+    }
+
+    fun getRecentImageMaxCount(context: Context): Int {
+        val stored = prefs(context).getInt(PREF_RECENT_IMAGE_MAX_COUNT, DEFAULT_RECENT_IMAGE_MAX_COUNT)
+        return if (stored >= 1) stored else DEFAULT_RECENT_IMAGE_MAX_COUNT
+    }
+
+    fun setRecentImageMaxCount(context: Context, maxCount: Int) {
+        val valid = maxCount.coerceAtLeast(1)
+        prefs(context).edit().putInt(PREF_RECENT_IMAGE_MAX_COUNT, valid).apply()
     }
 
     fun getRecentTtlHours(context: Context): Int {
@@ -296,7 +305,7 @@ object ClipboardVaultManager {
         }
 
         val safeMaxCount = maxRecentCount.coerceAtLeast(1)
-        trimRecentToLimitLocked(appContext, dao, safeMaxCount)
+        trimRecentTextToLimitLocked(dao, safeMaxCount)
 
         if (ttlHours > 0) {
             sweepExpiredRecentLocked(appContext, dao, ttlHours, nowMillis)
@@ -409,7 +418,7 @@ object ClipboardVaultManager {
                 resolvedMimeType = resolvedMimeType,
                 name = name,
                 isSensitive = isSensitive,
-                maxRecentCount = getRecentMaxCount(appContext),
+                maxRecentImageCount = getRecentImageMaxCount(appContext),
                 ttlHours = getRecentTtlHours(appContext),
                 nowMillis = nowMillis
             )
@@ -448,7 +457,7 @@ object ClipboardVaultManager {
                 resolvedMimeType = resolvedMimeType,
                 name = name,
                 isSensitive = isSensitive,
-                maxRecentCount = getRecentMaxCount(appContext),
+                maxRecentImageCount = getRecentImageMaxCount(appContext),
                 ttlHours = getRecentTtlHours(appContext),
                 nowMillis = nowMillis
             )
@@ -488,7 +497,7 @@ object ClipboardVaultManager {
                 resolvedMimeType = resolvedMimeType,
                 name = name,
                 isSensitive = isSensitive,
-                maxRecentCount = getRecentMaxCount(appContext),
+                maxRecentImageCount = getRecentImageMaxCount(appContext),
                 ttlHours = getRecentTtlHours(appContext),
                 nowMillis = nowMillis
             )
@@ -502,7 +511,7 @@ object ClipboardVaultManager {
         resolvedMimeType: String,
         name: String,
         isSensitive: Boolean,
-        maxRecentCount: Int,
+        maxRecentImageCount: Int,
         ttlHours: Int,
         nowMillis: Long
     ): ClipboardItem {
@@ -576,8 +585,8 @@ object ClipboardVaultManager {
             throw t
         }
 
-        val safeMaxCount = maxRecentCount.coerceAtLeast(1)
-        trimRecentToLimitLocked(appContext, dao, safeMaxCount)
+        val safeMaxImageCount = maxRecentImageCount.coerceAtLeast(1)
+        trimRecentImageToLimitLocked(appContext, dao, safeMaxImageCount)
         if (ttlHours > 0) {
             sweepExpiredRecentLocked(appContext, dao, ttlHours, nowMillis)
         }
@@ -632,139 +641,6 @@ object ClipboardVaultManager {
         }
     }
 
-    fun onAppResumedUnlockedForImage(
-        context: Context,
-        nowMillis: Long = System.currentTimeMillis()
-    ): Job {
-        val appContext = context.applicationContext
-        val pending = ClipboardMonitorService.getPendingImageClip(appContext)
-        val shouldReadSystem = shouldReadSystemClipboardOnOpen(appContext) || pending != null
-        val clipData = if (shouldReadSystem) {
-            runCatching {
-                val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                clipboard?.primaryClip
-            }.getOrNull()
-        } else {
-            null
-        }
-        val clipImageIndex = ClipboardMonitorPolicy.chooseImageItemIndex(clipData)
-        val clipUri = if (clipData != null && clipImageIndex >= 0 && clipImageIndex < clipData.itemCount) {
-            clipData.getItemAt(clipImageIndex)?.uri
-        } else {
-            null
-        }
-        val clipMime = if (clipUri != null) {
-            val resolverMime = runCatching { appContext.contentResolver.getType(clipUri) }.getOrNull()
-            val policyMime = ClipboardMonitorPolicy.extractMimeType(clipData)
-            when {
-                ClipboardMonitorPolicy.isSupportedImageMime(resolverMime) -> resolverMime!!.trim().lowercase()
-                ClipboardMonitorPolicy.isSupportedImageMime(policyMime) -> policyMime!!.trim().lowercase()
-                else -> null
-            }
-        } else {
-            null
-        }
-
-        val pendingUri = pending?.let { runCatching { Uri.parse(it.uriString) }.getOrNull() }
-        val targetUri: Uri?
-        val targetMime: String?
-        val usingPending: Boolean
-        when {
-            pending != null && clipUri != null && clipUri.toString() == pending.uriString -> {
-                targetUri = clipUri
-                targetMime = clipMime ?: pending.mimeType
-                usingPending = true
-            }
-            clipUri != null && clipMime != null -> {
-                targetUri = clipUri
-                targetMime = clipMime
-                usingPending = pending != null
-            }
-            pendingUri != null -> {
-                targetUri = pendingUri
-                targetMime = pending.mimeType
-                usingPending = true
-            }
-            else -> {
-                targetUri = null
-                targetMime = null
-                usingPending = false
-            }
-        }
-
-        return launchTrackedIo {
-            if (targetUri != null && targetMime != null) {
-                val safeAuth = targetUri.authority?.takeIf { !it.contains('/') && !it.contains('\\') } ?: "none"
-                var pfd: ParcelFileDescriptor? = null
-                var stream: FileInputStream? = null
-                try {
-                    pfd = appContext.contentResolver.openFileDescriptor(targetUri, "r")
-                    if (pfd != null) {
-                        stream = FileInputStream(pfd.fileDescriptor)
-                        val resolvedMime = resolveImageMimeType(targetMime, targetUri)
-                        val imported = ClipboardMediaStorage.importFromStream(
-                            context = appContext,
-                            inputStream = stream,
-                            mimeType = resolvedMime,
-                            sizeBytes = -1L,
-                            maxImageBytes = ClipboardMediaStorage.MAX_IMAGE_BYTES
-                        )
-                        if (imported.sizeBytes > 0L) {
-                            recordPreImportedImageCopy(
-                                context = appContext,
-                                storageName = imported.storageName,
-                                mimeType = resolvedMime,
-                                sizeBytes = imported.sizeBytes,
-                                sha256 = imported.sha256,
-                                name = "",
-                                isSensitive = false,
-                                respectInAppCapturePref = false,
-                                nowMillis = nowMillis
-                            )
-                            if (usingPending) {
-                                ClipboardMonitorService.clearPendingImageClip(appContext)
-                            }
-                            ClipboardMonitorTrace.record(
-                                "app.foreground.import ok auth=$safeAuth bytes=${imported.sizeBytes} mime=$resolvedMime sha=${imported.sha256.take(8)}"
-                            )
-                        } else {
-                            runCatching { ClipboardMediaStorage.delete(appContext, imported.storageName) }
-                            if (usingPending) {
-                                ClipboardMonitorService.clearPendingImageClip(appContext)
-                            }
-                            ClipboardMonitorTrace.record("app.foreground.import fail exc=EmptyFile auth=$safeAuth")
-                        }
-                    } else {
-                        if (usingPending) {
-                            ClipboardMonitorService.clearPendingImageClip(appContext)
-                        }
-                        ClipboardMonitorTrace.record("app.foreground.import fail exc=NullPfd auth=$safeAuth")
-                    }
-                } catch (_: SecurityException) {
-                    // Keep pending URI so the next foreground resume can retry with grant.
-                    ClipboardMonitorTrace.record("app.foreground.import fail exc=SecurityException auth=$safeAuth")
-                } catch (t: Throwable) {
-                    if (usingPending) {
-                        ClipboardMonitorService.clearPendingImageClip(appContext)
-                    }
-                    ClipboardMonitorTrace.record(
-                        "app.foreground.import fail exc=${t.javaClass.simpleName.ifBlank { "Throwable" }} auth=$safeAuth"
-                    )
-                } finally {
-                    runCatching { stream?.close() }
-                    runCatching { pfd?.close() }
-                }
-            }
-            sweepExpiredRecent(
-                context = appContext,
-                nowMillis = nowMillis
-            )
-            enforceRecentLimit(
-                context = appContext
-            )
-        }
-    }
-
     suspend fun sweepExpiredRecent(
         context: Context,
         nowMillis: Long = System.currentTimeMillis()
@@ -795,27 +671,37 @@ object ClipboardVaultManager {
 
     suspend fun enforceRecentLimit(
         context: Context,
-        maxRecentCount: Int = getRecentMaxCount(context)
+        maxRecentCount: Int = getRecentMaxCount(context),
+        maxRecentImageCount: Int = getRecentImageMaxCount(context)
     ): Int {
         val appContext = context.applicationContext
         return clipboardMutex.withLock {
-            trimRecentToLimitLocked(
-                appContext = appContext,
-                dao = dao(appContext),
-                maxRecentCount = maxRecentCount
-            )
+            val databaseDao = dao(appContext)
+            trimRecentTextToLimitLocked(databaseDao, maxRecentCount) +
+                trimRecentImageToLimitLocked(appContext, databaseDao, maxRecentImageCount)
         }
     }
 
     suspend fun enforceRecentLimit(
         dao: ClipboardDao,
-        maxRecentCount: Int = DEFAULT_RECENT_MAX_COUNT
+        maxRecentCount: Int = DEFAULT_RECENT_MAX_COUNT,
+        maxRecentImageCount: Int = DEFAULT_RECENT_IMAGE_MAX_COUNT
     ): Int = clipboardMutex.withLock {
-        trimRecentToLimitLocked(
-            appContext = null,
-            dao = dao,
-            maxRecentCount = maxRecentCount
-        )
+        trimRecentTextToLimitLocked(dao, maxRecentCount) +
+            trimRecentImageToLimitLocked(null, dao, maxRecentImageCount)
+    }
+
+    suspend fun clearAllRecent(context: Context): Int = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        val databaseDao = dao(appContext)
+        clipboardMutex.withLock {
+            val mediaCandidates = databaseDao.getAllRecentStorageNames()
+            val deletedCount = databaseDao.clearRecentItems()
+            if (mediaCandidates.isNotEmpty()) {
+                deleteMediaFilesIfUnreferenced(appContext, databaseDao, mediaCandidates)
+            }
+            deletedCount
+        }
     }
 
     private suspend fun sweepExpiredRecentLocked(
@@ -838,18 +724,26 @@ object ClipboardVaultManager {
         return deletedCount
     }
 
-    private suspend fun trimRecentToLimitLocked(
-        appContext: Context?,
+    private suspend fun trimRecentTextToLimitLocked(
         dao: ClipboardDao,
         maxRecentCount: Int
     ): Int {
         val safeMaxCount = maxRecentCount.coerceAtLeast(1)
+        return dao.trimRecentTextItemsToLimit(safeMaxCount)
+    }
+
+    private suspend fun trimRecentImageToLimitLocked(
+        appContext: Context?,
+        dao: ClipboardDao,
+        maxRecentImageCount: Int
+    ): Int {
+        val safeMaxCount = maxRecentImageCount.coerceAtLeast(1)
         val outOfLimitStorageNames = if (appContext != null) {
-            dao.getOutOfLimitRecentStorageNames(safeMaxCount)
+            dao.getOutOfLimitRecentImageStorageNames(safeMaxCount)
         } else {
             emptyList()
         }
-        val deletedCount = dao.trimRecentItemsToLimit(safeMaxCount)
+        val deletedCount = dao.trimRecentImageItemsToLimit(safeMaxCount)
         if (appContext != null && outOfLimitStorageNames.isNotEmpty()) {
             deleteMediaFilesIfUnreferenced(appContext, dao, outOfLimitStorageNames)
         }

@@ -670,7 +670,7 @@ class ClipboardMediaUiTest {
     }
 
     @Test
-    fun foregroundImageHook_onAppResumedUnlockedForImage_andMainScreenResume_capturesRecentImage(): Unit =
+    fun foregroundResume_withImageClip_doesNotCaptureRecentImage_whileLockedOrUnlocked(): Unit =
         runBlocking {
             val sharedDir = File(application.cacheDir, "shared_clipboard_images").apply { mkdirs() }
             val pngFile = File(sharedDir, "copied_from_gallery.png")
@@ -685,12 +685,7 @@ class ClipboardMediaUiTest {
             )
             systemClipboard.setPrimaryClip(ClipData.newRawUri("img", clipUri))
 
-            // 1) When readSystemClipboardOnOpen is disabled -> must NOT record
-            ClipboardVaultManager.setReadSystemClipboardOnOpenEnabled(application, false)
-            ClipboardVaultManager.onAppResumedUnlockedForImage(application, nowMillis = 10_000L).join()
-            assertEquals(0, db.clipboardDao().countRecentItems())
-
-            // 2) Enable readOnOpen, lock MainScreen -> ON_RESUME must NOT capture while locked
+            // 1) Even with readOnOpen enabled, locked MainScreen ON_RESUME must NOT capture image
             ClipboardVaultManager.setReadSystemClipboardOnOpenEnabled(application, true)
             val biometricMgr = application.getSystemService(android.hardware.biometrics.BiometricManager::class.java)
             Shadow.extract<ShadowBiometricManager>(biometricMgr).setCanAuthenticate(true)
@@ -747,7 +742,7 @@ class ClipboardMediaUiTest {
             ClipboardVaultManager.awaitPendingJobsForTesting()
             assertEquals(0, db.clipboardDao().countRecentItems())
 
-            // 3) Switch MainScreen to unlocked -> ON_RESUME captures system image clip into recent items
+            // 2) Switch MainScreen to unlocked -> ON_RESUME must still NOT capture system image clip
             Shadow.extract<ShadowBiometricManager>(biometricMgr).setCanAuthenticate(false)
             showUnlockedScreen = true
             composeTestRule.waitForIdle()
@@ -758,13 +753,7 @@ class ClipboardMediaUiTest {
             composeTestRule.waitForIdle()
             ClipboardVaultManager.awaitPendingJobsForTesting()
 
-            val recents = ClipboardVaultManager.observeRecentItems(application).first()
-            assertEquals(1, recents.size)
-            val captured = recents.single()
-            assertTrue(captured.isImage)
-            assertTrue(captured.isRecent)
-            assertFalse(captured.storageName.isNullOrBlank())
-            assertTrue(ClipboardMediaStorage.exists(application, captured.storageName!!))
+            assertEquals(0, db.clipboardDao().countRecentItems())
         }
 
     @Test

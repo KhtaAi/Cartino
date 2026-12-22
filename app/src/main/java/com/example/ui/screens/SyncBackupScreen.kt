@@ -617,12 +617,15 @@ fun SyncBackupSectionContent(
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Button(
                         onClick = { controller.launchLocalBackup() },
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("local_backup_button")
                     ) {
@@ -633,7 +636,7 @@ fun SyncBackupSectionContent(
                     OutlinedButton(
                         onClick = { controller.launchLocalRestore() },
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("local_restore_button")
                     ) {
@@ -763,7 +766,10 @@ fun SyncBackupSectionContent(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Button(
                         onClick = {
                             if (serverUrlInput.isBlank() || usernameInput.isBlank() || passwordWebDavInput.isBlank()) {
@@ -774,7 +780,7 @@ fun SyncBackupSectionContent(
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary),
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("webdav_backup_button")
                     ) {
@@ -791,7 +797,7 @@ fun SyncBackupSectionContent(
                             }
                         },
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("webdav_restore_button")
                     ) {
@@ -888,11 +894,14 @@ fun SyncBackupSectionContent(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Button(
                         onClick = { controller.showLogsDialog = true },
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("sync_logs_view_button")
                     ) {
@@ -912,7 +921,7 @@ fun SyncBackupSectionContent(
                             }
                         },
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("sync_logs_copy_button")
                     ) {

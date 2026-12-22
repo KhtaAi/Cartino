@@ -137,10 +137,6 @@ class ClipboardMonitorTraceTest {
                 override fun onTraceEvent(line: String?) {
                     callback.onTraceEvent(line)
                 }
-
-                override fun onImageClipPending(uriString: String?, mimeType: String?) {
-                    callback.onImageClipPending(uriString, mimeType)
-                }
             }
             val field = ClipboardMonitorUserService::class.java.getDeclaredField("callback")
             field.isAccessible = true
@@ -291,22 +287,17 @@ class ClipboardMonitorTraceTest {
         ClipboardMonitorService.setMonitorEnabled(application, true)
         ClipboardMonitorService.setScreenshotWatchEnabled(application, false)
 
-        val authority = "com.example.test.trace.provider"
-        val provider = Robolectric.buildContentProvider(FakeTraceClipProvider::class.java)
-            .create(authority)
-            .get()
-
         val secretText = "SUPER_SECRET_PASSWORD_SENTINEL_999"
         val secretFilename = "bank_statement_secret_file.png"
-        val okUri = Uri.parse("content://$authority/private/$secretFilename")
-        val deniedUri = Uri.parse("content://$authority/private/denied_$secretFilename")
-        val okFile = File(tempDir, secretFilename).apply { writeBytes(Random(99).nextBytes(1024)) }
-        provider.entries[okUri.toString()] = okFile to null
-        provider.entries[deniedUri.toString()] = okFile to SecurityException("denied")
+        val screenshotsDir = File(tempDir, "DCIM/Screenshots").apply { mkdirs() }
+        File(screenshotsDir, secretFilename).apply {
+            writeBytes(Random(99).nextBytes(1024))
+            setLastModified(110_000L)
+        }
+        val okUri = Uri.parse("content://com.example.test.trace.provider/private/$secretFilename")
 
         val userService = ClipboardMonitorUserService(application).apply {
-            retryDelaysMsForTesting = listOf(0L)
-            sleepForTesting = {}
+            screenshotDirsForTesting = listOf(screenshotsDir)
         }
         val bridge = ForwardingUserServiceBridge(userService, tempDir)
         ClipboardMonitorService.bridgeFactoryForTesting = { bridge }
@@ -316,29 +307,27 @@ class ClipboardMonitorTraceTest {
 
         // 1) Secret text clip
         userService.dispatchClipData(ClipData.newPlainText("secret", secretText), traceOrigin = "event")
-        // 2) Multi-item web image clip (item0=html, item1=image)
+        // 2) Multi-item web image clip (ignored by UserService, still traced without content)
         val multiClip = ClipData(
             ClipDescription("web-img", arrayOf("text/html", "image/png")),
-            ClipData.Item("<b>html</b>")
+            ClipData.Item("", "<b>html</b>")
         ).apply {
             addItem(ClipData.Item(okUri))
         }
         userService.dispatchClipData(multiClip, traceOrigin = "event")
-        // 3) Denied image clip
-        userService.dispatchClipData(
-            ClipData(ClipDescription("denied", arrayOf("image/png")), ClipData.Item(deniedUri)),
-            traceOrigin = "event"
-        )
+        // 3) Screenshot directory scan emits image + trace lines
+        userService.scanScreenshots(sinceMillis = 100_000L)
+        // 4) Diagnostic event from UserService forwarded safely
+        bridge.callback!!.onDiagnosticEvent("open_security", "SecurityException", "fileio", "extension")
 
         ClipboardVaultManager.awaitPendingJobsForTesting()
 
         val dump = ClipboardMonitorTrace.dump()
         assertTrue("Expected us.clip in trace:\n$dump", dump.contains("us.clip"))
         assertTrue("Expected mimes summary in trace:\n$dump", dump.contains("mimes=[text/html,image/png]"))
-        assertTrue("Expected chosen=1 in trace:\n$dump", dump.contains("chosen=1"))
-        assertTrue("Expected auth=$authority in trace:\n$dump", dump.contains("auth=$authority"))
-        assertTrue("Expected us.open ok in trace:\n$dump", dump.contains("us.open ok"))
-        assertTrue("Expected us.open fail SecurityException in trace:\n$dump", dump.contains("exc=SecurityException"))
+        assertTrue("Expected hasText=false in trace:\n$dump", dump.contains("hasText=false"))
+        assertTrue("Expected us.scan.dir in trace:\n$dump", dump.contains("us.scan.dir"))
+        assertTrue("Expected us.scan.fileio ok in trace:\n$dump", dump.contains("us.scan.fileio ok"))
         assertTrue("Expected app.text in trace:\n$dump", dump.contains("app.text #1"))
         assertTrue("Expected app.img.recv in trace:\n$dump", dump.contains("app.img.recv #1"))
         assertTrue("Expected app.img.import ok in trace:\n$dump", dump.contains("app.img.import ok"))

@@ -577,9 +577,10 @@ class ClipboardVaultManagerTest {
     }
 
     @Test
-    fun enforceRecentLimit_andTextCopy_evictOldestImageRowAndDeleteMediaFileFromDisk() = runBlocking {
+    fun enforceRecentLimit_trimsTextAndImagesIndependently_andDeletesTrimmedMediaFiles() = runBlocking {
         val appDao = CartinoDatabase.getDatabase(context).clipboardDao()
         ClipboardVaultManager.setRecentMaxCount(context, 25)
+        ClipboardVaultManager.setRecentImageMaxCount(context, 30)
         ClipboardVaultManager.setRecentTtlHours(context, 24)
 
         val img1 = ClipboardVaultManager.recordImageCopyFromBytes(
@@ -601,25 +602,96 @@ class ClipboardVaultManagerTest {
             nowMillis = 3_000L
         )!!
 
-        val trimmedCount = ClipboardVaultManager.enforceRecentLimit(context, maxRecentCount = 2)
-        assertEquals(1, trimmedCount)
-        assertNull(appDao.getItemById(img1.id))
-        assertFalse(ClipboardMediaStorage.exists(context, img1.storageName!!))
+        val txt1 = ClipboardVaultManager.recordCopy(context, "text-1", nowMillis = 4_000L)!!
+        val txt2 = ClipboardVaultManager.recordCopy(context, "text-2", nowMillis = 5_000L)!!
+        val txt3 = ClipboardVaultManager.recordCopy(context, "text-3", nowMillis = 6_000L)!!
+
+        // Trimming text cap to 2 must ONLY remove oldest text (txt1) and leave all 3 images untouched
+        val textTrimmed = ClipboardVaultManager.enforceRecentLimit(
+            context = context,
+            maxRecentCount = 2,
+            maxRecentImageCount = 30
+        )
+        assertEquals(1, textTrimmed)
+        assertNull(appDao.getItemById(txt1.id))
+        assertNotNull(appDao.getItemById(txt2.id))
+        assertNotNull(appDao.getItemById(txt3.id))
+        assertEquals(3, appDao.countRecentImageItems())
+        assertTrue(ClipboardMediaStorage.exists(context, img1.storageName!!))
         assertTrue(ClipboardMediaStorage.exists(context, img2.storageName!!))
         assertTrue(ClipboardMediaStorage.exists(context, img3.storageName!!))
 
-        // New text copy via Context when cap=2 also evicts oldest remaining image (img2) and cleans disk
+        // New text copy via Context when text cap=2 must NOT evict any image
         ClipboardVaultManager.setRecentMaxCount(context, 2)
-        val textCopy = ClipboardVaultManager.recordCopy(
+        val txt4 = ClipboardVaultManager.recordCopy(
             context = context,
-            content = "latest-text-pushing-img2",
-            nowMillis = 4_000L
+            content = "latest-text-must-not-evict-images",
+            nowMillis = 7_000L
         )!!
-        assertNotNull(textCopy)
+        assertNotNull(txt4)
+        assertNull(appDao.getItemById(txt2.id))
+        assertEquals(2, appDao.countRecentTextItems())
+        assertEquals(3, appDao.countRecentImageItems())
+        assertTrue(ClipboardMediaStorage.exists(context, img1.storageName!!))
+
+        // Trimming image cap to 2 must ONLY evict oldest image (img1) and delete its media file; text stays untouched
+        ClipboardVaultManager.setRecentImageMaxCount(context, 2)
+        val img4 = ClipboardVaultManager.recordImageCopyFromBytes(
+            context = context,
+            bytes = Random(44).nextBytes(3072),
+            mimeType = "image/png",
+            nowMillis = 8_000L
+        )!!
+        assertNotNull(img4)
+        assertNull(appDao.getItemById(img1.id))
         assertNull(appDao.getItemById(img2.id))
+        assertFalse(ClipboardMediaStorage.exists(context, img1.storageName!!))
         assertFalse(ClipboardMediaStorage.exists(context, img2.storageName!!))
         assertNotNull(appDao.getItemById(img3.id))
+        assertNotNull(appDao.getItemById(img4.id))
         assertTrue(ClipboardMediaStorage.exists(context, img3.storageName!!))
+        assertTrue(ClipboardMediaStorage.exists(context, img4.storageName!!))
+        assertEquals(2, appDao.countRecentTextItems())
+        assertEquals(2, appDao.countRecentImageItems())
+    }
+
+    @Test
+    fun clearAllRecent_deletesAllRecentTextAndImageRowsAndMedia_preservingPermanentItems() = runBlocking {
+        val appDao = CartinoDatabase.getDatabase(context).clipboardDao()
+
+        val recentText1 = ClipboardVaultManager.recordCopy(context, "recent-text-1", nowMillis = 1_000L)!!
+        val recentText2 = ClipboardVaultManager.recordCopy(context, "recent-text-2", nowMillis = 2_000L)!!
+        val recentImg = ClipboardVaultManager.recordImageCopyFromBytes(
+            context = context,
+            bytes = Random(701).nextBytes(2048),
+            mimeType = "image/png",
+            nowMillis = 3_000L
+        )!!
+        val permText = ClipboardVaultManager.savePermanentItem(
+            context = context,
+            content = "permanent-text-safe",
+            groupId = null,
+            name = "دائمی متنی"
+        )!!
+        val permImg = ClipboardVaultManager.savePermanentImageFromUri(
+            context = context,
+            uri = Uri.fromFile(createTempImageFile("perm_clear_all.png", Random(702).nextBytes(2048))),
+            groupId = null,
+            name = "دائمی تصویری"
+        )
+
+        val deletedCount = ClipboardVaultManager.clearAllRecent(context)
+
+        assertEquals(3, deletedCount)
+        assertEquals(0, appDao.countRecentItems())
+        assertNull(appDao.getItemById(recentText1.id))
+        assertNull(appDao.getItemById(recentText2.id))
+        assertNull(appDao.getItemById(recentImg.id))
+        assertFalse(ClipboardMediaStorage.exists(context, recentImg.storageName!!))
+
+        assertNotNull(appDao.getItemById(permText.id))
+        assertNotNull(appDao.getItemById(permImg.id))
+        assertTrue(ClipboardMediaStorage.exists(context, permImg.storageName!!))
     }
 
     @Test

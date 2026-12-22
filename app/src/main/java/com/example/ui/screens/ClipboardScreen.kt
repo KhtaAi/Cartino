@@ -39,9 +39,11 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -50,6 +52,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
@@ -171,12 +175,17 @@ internal fun ClipboardScreenContent(
     var itemToEdit by remember { mutableStateOf<ClipboardItem?>(null) }
     var itemToView by remember { mutableStateOf<ClipboardItem?>(null) }
     var itemToSavePermanent by remember { mutableStateOf<ClipboardItem?>(null) }
+    var showRecentMenu by remember { mutableStateOf(false) }
+    var showClearRecentConfirmDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(isRecentView) {
         if (isRecentView) {
             showFabSheet = false
             showAddGroupDialog = false
             showAddItemSheet = false
+        } else {
+            showRecentMenu = false
+            showClearRecentConfirmDialog = false
         }
     }
 
@@ -355,6 +364,13 @@ internal fun ClipboardScreenContent(
             ClipboardBreadcrumbBar(
                 breadcrumbGroups = breadcrumbGroups,
                 isRecentView = isRecentView,
+                recentCount = recentItems.size,
+                showRecentMenu = showRecentMenu,
+                onRecentMenuExpandedChange = { showRecentMenu = it },
+                onClearAllRecentClick = {
+                    showRecentMenu = false
+                    showClearRecentConfirmDialog = true
+                },
                 onNavigateToGroup = { targetGroupId ->
                     viewModel.setCurrentClipboardGroupId(targetGroupId)
                 }
@@ -765,12 +781,82 @@ internal fun ClipboardScreenContent(
             }
         )
     }
+
+    // Clear All Recent Confirmation Dialog
+    if (showClearRecentConfirmDialog && isRecentView) {
+        val currentRecentCount = recentItems.size
+        AlertDialog(
+            onDismissRequest = { showClearRecentConfirmDialog = false },
+            modifier = Modifier.testTag("clipboard_recent_clear_confirm_dialog"),
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = {
+                Text(
+                    text = "حذف همه کپی‌های اخیر",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "آیا از حذف همه \u2068${String.format(Locale.US, "%d", currentRecentCount)}\u2069 مورد کپی اخیر (متن و تصویر) و فایل‌های رسانه آن‌ها مطمئن هستید؟ آیتم‌های دائمی دست‌نخورده باقی می‌مانند.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.clearAllRecentClipboardItems(
+                            onSuccess = { deletedCount ->
+                                showClearRecentConfirmDialog = false
+                                Toast.makeText(
+                                    context,
+                                    "\u2068${String.format(Locale.US, "%d", deletedCount)}\u2069 مورد کپی اخیر حذف شد",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            onError = { msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("clipboard_recent_clear_confirm")
+                ) {
+                    Text("حذف همه")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showClearRecentConfirmDialog = false },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("clipboard_recent_clear_cancel")
+                ) {
+                    Text("انصراف")
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun ClipboardBreadcrumbBar(
     breadcrumbGroups: List<ClipboardGroup>,
     isRecentView: Boolean,
+    recentCount: Int,
+    showRecentMenu: Boolean,
+    onRecentMenuExpandedChange: (Boolean) -> Unit,
+    onClearAllRecentClick: () -> Unit,
     onNavigateToGroup: (String?) -> Unit
 ) {
     Surface(
@@ -784,84 +870,140 @@ private fun ClipboardBreadcrumbBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 10.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
-                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { onNavigateToGroup(null) }
-                    .padding(horizontal = 8.dp, vertical = 6.dp)
-                    .testTag("clipboard_breadcrumb_root")
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Default.Home,
-                    contentDescription = "ریشه",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = "ریشه",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (breadcrumbGroups.isEmpty() && !isRecentView) FontWeight.Bold else FontWeight.Medium,
-                    color = if (breadcrumbGroups.isEmpty() && !isRecentView) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                )
-            }
-
-            if (isRecentView) {
-                Icon(
-                    imageVector = Icons.Default.ChevronLeft,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = "کپی‌های اخیر",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onNavigateToGroup(null) }
                         .padding(horizontal = 8.dp, vertical = 6.dp)
-                        .testTag("clipboard_breadcrumb_recent")
-                )
-            } else {
-                breadcrumbGroups.forEachIndexed { index, group ->
-                    val isLast = index == breadcrumbGroups.lastIndex
+                        .testTag("clipboard_breadcrumb_root")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Home,
+                        contentDescription = "ریشه",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "ریشه",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = if (breadcrumbGroups.isEmpty() && !isRecentView) FontWeight.Bold else FontWeight.Medium,
+                        color = if (breadcrumbGroups.isEmpty() && !isRecentView) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+
+                if (isRecentView) {
                     Icon(
                         imageVector = Icons.Default.ChevronLeft,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
                     )
-                    Box(
-                        contentAlignment = Alignment.Center,
+                    Text(
+                        text = "کپی‌های اخیر",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { onNavigateToGroup(group.id) }
                             .padding(horizontal = 8.dp, vertical = 6.dp)
-                            .testTag("clipboard_breadcrumb_group_${group.id}")
+                            .testTag("clipboard_breadcrumb_recent")
+                    )
+                } else {
+                    breadcrumbGroups.forEachIndexed { index, group ->
+                        val isLast = index == breadcrumbGroups.lastIndex
+                        Icon(
+                            imageVector = Icons.Default.ChevronLeft,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onNavigateToGroup(group.id) }
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                .testTag("clipboard_breadcrumb_group_${group.id}")
+                        ) {
+                            Text(
+                                text = group.name,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (isLast) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isLast) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (isRecentView) {
+                Box {
+                    IconButton(
+                        onClick = { onRecentMenuExpandedChange(true) },
+                        modifier = Modifier.testTag("clipboard_recent_menu")
                     ) {
-                        Text(
-                            text = group.name,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (isLast) FontWeight.Bold else FontWeight.Medium,
-                            color = if (isLast) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "منوی کپی‌های اخیر",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = showRecentMenu,
+                        onDismissRequest = { onRecentMenuExpandedChange(false) }
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "حذف همه کپی‌های اخیر",
+                                    color = if (recentCount > 0) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
                             },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = null,
+                                    tint = if (recentCount > 0) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            },
+                            enabled = recentCount > 0,
+                            onClick = onClearAllRecentClick,
+                            modifier = Modifier.testTag("clipboard_recent_clear_all")
                         )
                     }
                 }

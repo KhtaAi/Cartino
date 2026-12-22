@@ -8,8 +8,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -494,13 +492,16 @@ fun ClipboardBackupSectionCard(
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Button(
                     onClick = { controller.launchLocalBackup() },
                     enabled = !isBusy,
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth()
                         .heightIn(min = 48.dp)
                         .testTag("clipboard_backup_local_backup_button")
                 ) {
@@ -512,7 +513,7 @@ fun ClipboardBackupSectionCard(
                     onClick = { controller.launchLocalRestore() },
                     enabled = !isBusy,
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth()
                         .heightIn(min = 48.dp)
                         .testTag("clipboard_backup_local_restore_button")
                 ) {
@@ -520,15 +521,12 @@ fun ClipboardBackupSectionCard(
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("بازیابی از فایل", maxLines = 1, softWrap = false)
                 }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { controller.launchWebDavUpload(context) },
                     enabled = !isBusy,
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary),
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth()
                         .heightIn(min = 48.dp)
                         .testTag("clipboard_backup_webdav_upload_button")
                 ) {
@@ -540,7 +538,7 @@ fun ClipboardBackupSectionCard(
                     onClick = { controller.launchWebDavDownload(context) },
                     enabled = !isBusy,
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth()
                         .heightIn(min = 48.dp)
                         .testTag("clipboard_backup_webdav_download_button")
                 ) {
@@ -553,7 +551,6 @@ fun ClipboardBackupSectionCard(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ClipboardBackupDialogsHost(
     controller: ClipboardBackupController
@@ -914,8 +911,8 @@ fun ClipboardBackupDialogsHost(
                     LocalLayoutDirection provides LayoutDirection.Rtl,
                     LocalTextStyle provides TextStyle(fontFamily = VazirmatnFontFamily)
                 ) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         TextButton(
@@ -924,6 +921,7 @@ fun ClipboardBackupDialogsHost(
                                 deferred.complete(ClipboardMergeStrategy.SKIP)
                             },
                             modifier = Modifier
+                                .fillMaxWidth()
                                 .heightIn(min = 48.dp)
                                 .testTag("clipboard_backup_conflict_skip")
                         ) {
@@ -935,6 +933,7 @@ fun ClipboardBackupDialogsHost(
                                 deferred.complete(ClipboardMergeStrategy.RENAME)
                             },
                             modifier = Modifier
+                                .fillMaxWidth()
                                 .heightIn(min = 48.dp)
                                 .testTag("clipboard_backup_conflict_rename")
                         ) {
@@ -946,6 +945,7 @@ fun ClipboardBackupDialogsHost(
                                 deferred.complete(ClipboardMergeStrategy.REPLACE)
                             },
                             modifier = Modifier
+                                .fillMaxWidth()
                                 .heightIn(min = 48.dp)
                                 .testTag("clipboard_backup_conflict_replace")
                         ) {

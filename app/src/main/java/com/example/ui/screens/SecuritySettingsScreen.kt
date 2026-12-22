@@ -173,6 +173,7 @@ fun SecuritySettingsScreen(
     val clipboardCaptureInAppCopies by viewModel.clipboardCaptureInAppCopies.collectAsState()
     val clipboardReadSystemOnOpen by viewModel.clipboardReadSystemOnOpen.collectAsState()
     val clipboardRecentMaxCount by viewModel.clipboardRecentMaxCount.collectAsState()
+    val clipboardRecentImageMaxCount by viewModel.clipboardRecentImageMaxCount.collectAsState()
     val clipboardRecentTtlHours by viewModel.clipboardRecentTtlHours.collectAsState()
     val clipboardReturnMode by viewModel.clipboardReturnMode.collectAsState()
     val isTotpEnabled by viewModel.isTotpEnabled.collectAsState()
@@ -627,9 +628,9 @@ fun SecuritySettingsScreen(
                     }
                 }
 
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
                         onClick = {
@@ -639,7 +640,7 @@ fun SecuritySettingsScreen(
                             )
                         },
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("settings_battery_settings_button")
                     ) {
@@ -649,6 +650,7 @@ fun SecuritySettingsScreen(
                     OutlinedButton(
                         onClick = { showBatteryHelpDialog = true },
                         modifier = Modifier
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("settings_battery_help_button")
                     ) {
@@ -865,7 +867,7 @@ fun SecuritySettingsScreen(
                         fontSize = 13.sp
                     )
                     Text(
-                        text = "همیشه هنگام باز شدن اپ و پس از احراز هویت، آخرین متن یا تصویر کپی‌شده خوانده می‌شود؛ حذف تکراری جلوی ثبت مجدد را می‌گیرد.",
+                        text = "همیشه هنگام باز شدن اپ و پس از احراز هویت، آخرین متن کپی‌شده خوانده می‌شود؛ حذف تکراری جلوی ثبت مجدد را می‌گیرد.",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1043,14 +1045,14 @@ fun SecuritySettingsScreen(
                     )
                 }
 
-                FlowRow(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
                         onClick = { openShizukuOrAppDetails(context) },
                         modifier = Modifier
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("clipboard_monitor_open_shizuku")
                     ) {
@@ -1075,6 +1077,7 @@ fun SecuritySettingsScreen(
                         },
                         enabled = isShizukuAvailable && !hasShizukuPermission,
                         modifier = Modifier
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("clipboard_monitor_request_permission")
                     ) {
@@ -1084,6 +1087,7 @@ fun SecuritySettingsScreen(
                     OutlinedButton(
                         onClick = { showBatteryHelpDialog = true },
                         modifier = Modifier
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("clipboard_monitor_battery_help")
                     ) {
@@ -1102,6 +1106,7 @@ fun SecuritySettingsScreen(
                             ).show()
                         },
                         modifier = Modifier
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("clipboard_monitor_trace_copy")
                     ) {
@@ -1118,6 +1123,7 @@ fun SecuritySettingsScreen(
                             ).show()
                         },
                         modifier = Modifier
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("clipboard_monitor_trace_clear")
                     ) {
@@ -1132,10 +1138,10 @@ fun SecuritySettingsScreen(
                 color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
             )
 
-            // 3. Recent items cap numeric input (5..200)
+            // 3. Recent items cap numeric input for text (5..200)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "سقف کپی‌های اخیر (\u20685\u2069 تا \u2068200\u2069 مورد)",
+                    text = "سقف کپی‌های اخیر (متن)",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -1187,6 +1193,71 @@ fun SecuritySettingsScreen(
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.error,
                         modifier = Modifier.testTag("clipboard_settings_cap_error")
+                    )
+                }
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.fillMaxWidth(),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
+
+            // 3.5 Recent image/screenshot items cap numeric input (5..200)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "سقف کپی‌های اخیر (تصویر/اسکرین‌شات)",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                var imageCapInputText by remember(clipboardRecentImageMaxCount) {
+                    mutableStateOf(String.format(Locale.US, "%d", clipboardRecentImageMaxCount))
+                }
+                var imageCapError by remember(clipboardRecentImageMaxCount) { mutableStateOf<String?>(null) }
+
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    OutlinedTextField(
+                        value = imageCapInputText,
+                        onValueChange = { raw ->
+                            val normalized = TextPreprocessor.convertPersianArabicDigitsToEnglish(raw)
+                            imageCapInputText = normalized
+                            val trimmed = normalized.trim()
+                            val parsed = trimmed.toIntOrNull()
+                            when {
+                                trimmed.isEmpty() -> {
+                                    imageCapError = "لطفاً عددی بین \u20685\u2069 تا \u2068200\u2069 وارد کنید"
+                                }
+                                parsed == null -> {
+                                    imageCapError = "فقط عدد صحیح مجاز است"
+                                }
+                                parsed !in CartinoViewModel.CLIPBOARD_RECENT_MIN_CAP..CartinoViewModel.CLIPBOARD_RECENT_MAX_CAP -> {
+                                    imageCapError = "مقدار باید بین \u20685\u2069 تا \u2068200\u2069 باشد"
+                                }
+                                else -> {
+                                    imageCapError = null
+                                    viewModel.setClipboardRecentImageMaxCount(parsed)
+                                }
+                            }
+                        },
+                        label = { Text("تعداد حداکثر (\u20685\u2069 تا \u2068200\u2069)") },
+                        isError = imageCapError != null,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("clipboard_settings_image_cap_input")
+                    )
+                }
+
+                if (imageCapError != null) {
+                    Text(
+                        text = imageCapError!!,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("clipboard_settings_image_cap_error")
                     )
                 }
             }

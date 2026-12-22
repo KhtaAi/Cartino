@@ -211,90 +211,20 @@ class ClipboardMonitorImageBridgeTest {
     }
 
     @Test
-    fun userService_withImageClipAndMockPfd_invokesCallbackWithExactMetadataAndClosesPfds() {
-        val authority = "com.example.test.clipmedia.valid"
+    fun userService_withImageClipMultiItemWebOrPdfUri_emitsNeitherImageNorText_andCreatesNoRecent_whileTextWorks(): Unit = runBlocking {
+        val authority = "com.example.test.clipmedia.ignored"
         val provider = Robolectric.buildContentProvider(FakeClipboardMediaProvider::class.java)
             .create(authority)
             .get()
 
-        val imageBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47) + Random(1234).nextBytes(40 * 1024)
-        val expectedSha = sha256Hex(imageBytes)
-        val file = File(tempSourceDir, "copied_photo.png").apply { writeBytes(imageBytes) }
+        val imageBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47) + Random(1234).nextBytes(4 * 1024)
+        val imageFile = File(tempSourceDir, "copied_photo.png").apply { writeBytes(imageBytes) }
         val imageUri = Uri.parse("content://$authority/item/1")
         provider.entries[imageUri.toString()] = ProviderEntry(
-            file = file,
+            file = imageFile,
             mimeType = "image/png",
             reportedSize = imageBytes.size.toLong()
         )
-
-        val clipDescription = ClipDescription("img", arrayOf("image/png")).apply {
-            extras = PersistableBundle().apply {
-                putString("sourcePackage", "com.source.gallery")
-            }
-        }
-        val clipData = ClipData(clipDescription, ClipData.Item(imageUri))
-
-        val receivedImages = mutableListOf<ReceivedImageCall>()
-        val receivedTexts = mutableListOf<String?>()
-        val userService = ClipboardMonitorUserService(application)
-        val callbackField = ClipboardMonitorUserService::class.java.getDeclaredField("callback")
-        callbackField.isAccessible = true
-        callbackField.set(
-            userService,
-            object : IClipboardMonitorCallback.Stub() {
-                override fun onClipboardTextChanged(text: String?) {
-                    receivedTexts.add(text)
-                }
-
-                override fun onClipboardImageReceived(
-                    pfd: ParcelFileDescriptor?,
-                    mimeType: String?,
-                    sizeBytes: Long,
-                    sourcePackage: String?
-                ) {
-                    assertNotNull(pfd)
-                    val streamedBytes = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
-                    receivedImages.add(
-                        ReceivedImageCall(
-                            bytes = streamedBytes,
-                            mimeType = mimeType,
-                            sizeBytes = sizeBytes,
-                            sourcePackage = sourcePackage
-                        )
-                    )
-                }
-
-                override fun onDiagnosticEvent(
-                    code: String?,
-                    exceptionClass: String?,
-                    authority: String?,
-                    mimeSource: String?
-                ) = Unit
-                override fun onTraceEvent(line: String?) = Unit
-                override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
-            }
-        )
-
-        userService.dispatchClipData(clipData)
-
-        assertEquals(0, receivedTexts.size)
-        assertEquals(1, receivedImages.size)
-        val call = receivedImages.single()
-        assertArrayEquals(imageBytes, call.bytes)
-        assertEquals("image/png", call.mimeType)
-        assertEquals(imageBytes.size.toLong(), call.sizeBytes)
-        assertEquals(expectedSha, sha256Hex(call.bytes))
-        assertEquals("com.source.gallery", call.sourcePackage)
-        assertEquals(1, provider.openFileCallCount)
-        assertTrue(provider.openedPfds.all { it.closed })
-    }
-
-    @Test
-    fun userService_withNonImageClips_textPlainAndPdf_neverInvokesImageCallback_andPreservesTextPath() {
-        val authority = "com.example.test.clipmedia.nonimage"
-        val provider = Robolectric.buildContentProvider(FakeClipboardMediaProvider::class.java)
-            .create(authority)
-            .get()
 
         val pdfFile = File(tempSourceDir, "doc.pdf").apply { writeBytes("%PDF-1.7 sample".toByteArray()) }
         val pdfUri = Uri.parse("content://$authority/doc/1")
@@ -333,91 +263,45 @@ class ClipboardMonitorImageBridgeTest {
                     authority: String?,
                     mimeSource: String?
                 ) = Unit
+
                 override fun onTraceEvent(line: String?) = Unit
-                override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
             }
         )
 
-        // PDF URI must be ignored for both text & image callbacks without opening any PFD
-        val pdfClip = ClipData(ClipDescription("pdf", arrayOf("application/pdf")), ClipData.Item(pdfUri))
-        userService.dispatchClipData(pdfClip)
+        // Single image URI clip
+        val imageDescription = ClipDescription("img", arrayOf("image/png")).apply {
+            extras = PersistableBundle().apply {
+                putString("sourcePackage", "com.source.gallery")
+            }
+        }
+        userService.dispatchClipData(ClipData(imageDescription, ClipData.Item(imageUri)))
+
+        // Multi-item web clip (HTML + image URI)
+        val multiWebClip = ClipData(
+            ClipDescription("web-img", arrayOf("text/html", "image/png")),
+            ClipData.Item("", "<img src=\"https://example.test/p.png\">")
+        ).apply {
+            addItem(ClipData.Item(imageUri))
+        }
+        userService.dispatchClipData(multiWebClip, sourcePackageOverride = "com.android.chrome")
+
+        // PDF URI clip
+        userService.dispatchClipData(
+            ClipData(ClipDescription("pdf", arrayOf("application/pdf")), ClipData.Item(pdfUri))
+        )
+
+        ClipboardVaultManager.awaitPendingJobsForTesting()
+
         assertEquals(0, receivedImages.size)
         assertEquals(0, receivedTexts.size)
         assertEquals(0, provider.openFileCallCount)
-        assertEquals(1, userService.rejectedImageCount)
+        assertEquals(0, userService.rejectedImageCount)
+        assertEquals(0, db.clipboardDao().countRecentItems())
 
         // Plain text clip must continue working normally
         userService.dispatchClipData(ClipData.newPlainText("label", "plain-text-still-works"))
         assertEquals(0, receivedImages.size)
         assertEquals(listOf("plain-text-still-works"), receivedTexts)
-    }
-
-    @Test
-    fun userService_withImageExceeding25MB_rejectsWithoutCallingCallbackOrLeakingPfd() {
-        val authority = "com.example.test.clipmedia.oversized"
-        val provider = Robolectric.buildContentProvider(FakeClipboardMediaProvider::class.java)
-            .create(authority)
-            .get()
-
-        var imageCallbacks = 0
-        val userService = ClipboardMonitorUserService(application)
-        val callbackField = ClipboardMonitorUserService::class.java.getDeclaredField("callback")
-        callbackField.isAccessible = true
-        callbackField.set(
-            userService,
-            object : IClipboardMonitorCallback.Stub() {
-                override fun onClipboardTextChanged(text: String?) = Unit
-                override fun onClipboardImageReceived(
-                    pfd: ParcelFileDescriptor?,
-                    mimeType: String?,
-                    sizeBytes: Long,
-                    sourcePackage: String?
-                ) {
-                    imageCallbacks++
-                }
-
-                override fun onDiagnosticEvent(
-                    code: String?,
-                    exceptionClass: String?,
-                    authority: String?,
-                    mimeSource: String?
-                ) = Unit
-                override fun onTraceEvent(line: String?) = Unit
-                override fun onImageClipPending(uriString: String?, mimeType: String?) = Unit
-            }
-        )
-
-        // Case 1: Reported OpenableColumns.SIZE > 25MB -> must reject BEFORE opening PFD
-        val metaOversizedFile = File(tempSourceDir, "meta_oversized.png").apply { writeBytes(ByteArray(128)) }
-        val metaOversizedUri = Uri.parse("content://$authority/oversized/meta")
-        provider.entries[metaOversizedUri.toString()] = ProviderEntry(
-            file = metaOversizedFile,
-            mimeType = "image/png",
-            reportedSize = ClipboardMediaStorage.MAX_IMAGE_BYTES + 1L
-        )
-        userService.dispatchClipData(
-            ClipData(ClipDescription("img", arrayOf("image/png")), ClipData.Item(metaOversizedUri))
-        )
-        assertEquals(0, imageCallbacks)
-        assertEquals(0, provider.openFileCallCount)
-        assertEquals(1, userService.rejectedImageCount)
-
-        // Case 2: Reported size unknown (-1), actual stream exceeds 25MB -> stops reading cleanly & closes PFD
-        val realOversizedBytes = ByteArray(ClipboardMediaStorage.MAX_IMAGE_BYTES.toInt() + 64) { 0x1A }
-        val streamOversizedFile = File(tempSourceDir, "stream_oversized.jpg").apply { writeBytes(realOversizedBytes) }
-        val streamOversizedUri = Uri.parse("content://$authority/oversized/stream")
-        provider.entries[streamOversizedUri.toString()] = ProviderEntry(
-            file = streamOversizedFile,
-            mimeType = "image/jpeg",
-            reportedSize = null
-        )
-        userService.dispatchClipData(
-            ClipData(ClipDescription("img", arrayOf("image/jpeg")), ClipData.Item(streamOversizedUri))
-        )
-        assertEquals(0, imageCallbacks)
-        assertEquals(1, provider.openFileCallCount)
-        assertEquals(2, userService.rejectedImageCount)
-        assertTrue(provider.openedPfds.all { it.closed })
     }
 
     @Test
@@ -585,12 +469,6 @@ class ClipboardMonitorImageBridgeTest {
         assertFalse(ClipboardMonitorPolicy.isSupportedImageMime("text/plain"))
         assertFalse(ClipboardMonitorPolicy.isSupportedImageMime("image/"))
         assertFalse(ClipboardMonitorPolicy.isSupportedImageMime(null))
-
-        val uriClip = ClipData.newRawUri("img", Uri.parse("content://media/external/images/photo.webp"))
-        assertEquals("image/webp", ClipboardMonitorPolicy.extractMimeType(uriClip))
-
-        val pdfClip = ClipData(ClipDescription("pdf", arrayOf("application/pdf")), ClipData.Item("content://docs/a.pdf"))
-        assertEquals("application/pdf", ClipboardMonitorPolicy.extractMimeType(pdfClip))
 
         val sample = Random(77).nextBytes(128 * 1024 + 17)
         val (sha, total) = ClipboardMonitorPolicy.computeSha256FromStream(

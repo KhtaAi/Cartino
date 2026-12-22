@@ -34,8 +34,11 @@ import com.example.ui.CartinoViewModel
 import com.example.ui.MainScreen
 import com.example.ui.screens.ClipboardScreen
 import com.example.ui.theme.CartinoTheme
+import com.example.util.ClipboardMediaStorage
 import com.example.util.ClipboardVaultManager
 import com.example.util.SecurityManager
+import java.io.File
+import kotlin.random.Random
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -976,5 +979,131 @@ class ClipboardScreenTest {
         assertEquals("آیتم اخیر زنده", dbAfterRtl.name)
         assertEquals(recentContent, dbAfterRtl.decrypted().content)
         assertFalse(dbAfterRtl.isSensitive)
+    }
+
+    @Test
+    fun recentOverflowMenu_presentInRecentView_withClearAllOption_andHiddenOutsideRecentView() {
+        composeTestRule.setContent {
+            CartinoTheme {
+                ClipboardScreen(viewModel = viewModel)
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        // Hidden at root
+        composeTestRule.onNodeWithTag("clipboard_recent_menu").assertDoesNotExist()
+
+        // Navigate into recent view
+        composeTestRule.runOnUiThread {
+            viewModel.setCurrentClipboardGroupId(CartinoViewModel.CLIPBOARD_VIRTUAL_RECENT_ID)
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("clipboard_recent_menu").assertIsDisplayed().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clipboard_recent_clear_all").assertIsDisplayed()
+        composeTestRule.onNodeWithText("حذف همه کپی‌های اخیر").assertIsDisplayed()
+    }
+
+    @Test
+    fun clearAllRecentDialog_showsTotalCount_cancelPreservesAll_confirmDeletesOnlyRecentAndMediaWithToast(): Unit = runBlocking {
+        ClipboardMediaStorage.setTestKeyProviderForTesting {
+            val field = SecurityManager::class.java.getDeclaredField("cachedSecretKey")
+            field.isAccessible = true
+            field.get(SecurityManager) as SecretKey
+        }
+        val tempDir = File(application.cacheDir, "clear_all_recent_ui_test").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        try {
+            val recentText1 = ClipboardVaultManager.recordCopy(application, "UI_RECENT_1", nowMillis = 1_000L)!!
+            val recentText2 = ClipboardVaultManager.recordCopy(application, "UI_RECENT_2", nowMillis = 2_000L)!!
+            val recentImg = ClipboardVaultManager.recordImageCopyFromBytes(
+                context = application,
+                bytes = Random(801).nextBytes(2048),
+                mimeType = "image/png",
+                nowMillis = 3_000L
+            )!!
+            val permText = ClipboardVaultManager.savePermanentItem(
+                context = application,
+                content = "UI_PERM_KEEP",
+                groupId = null,
+                name = "متن دائمی"
+            )!!
+            val permImgFile = File(tempDir, "perm_keep.png").apply {
+                writeBytes(Random(802).nextBytes(2048))
+            }
+            val permImg = ClipboardVaultManager.savePermanentImageFromUri(
+                context = application,
+                uri = android.net.Uri.fromFile(permImgFile),
+                groupId = null,
+                name = "تصویر دائمی"
+            )
+
+            composeTestRule.setContent {
+                CartinoTheme {
+                    ClipboardScreen(viewModel = viewModel)
+                }
+            }
+
+            composeTestRule.waitUntil(5000) {
+                runCatching {
+                    composeTestRule.onNodeWithTag("clipboard_recent_row").assertIsDisplayed()
+                }.isSuccess
+            }
+            composeTestRule.onNodeWithTag("clipboard_recent_row").performClick()
+            composeTestRule.waitUntil(5000) {
+                runCatching {
+                    composeTestRule.onNodeWithTag("clipboard_recent_menu").assertIsDisplayed()
+                }.isSuccess
+            }
+
+            // Open menu -> Clear all -> verify dialog shows total recent count (3)
+            composeTestRule.onNodeWithTag("clipboard_recent_menu").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("clipboard_recent_clear_all").performClick()
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("clipboard_recent_clear_confirm_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithText(
+                "آیا از حذف همه \u20683\u2069 مورد کپی اخیر (متن و تصویر) و فایل‌های رسانه آن‌ها مطمئن هستید؟ آیتم‌های دائمی دست‌نخورده باقی می‌مانند."
+            ).assertIsDisplayed()
+
+            // Cancel -> nothing deleted
+            composeTestRule.onNodeWithTag("clipboard_recent_clear_cancel").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("clipboard_recent_clear_confirm_dialog").assertDoesNotExist()
+            assertEquals(3, db.clipboardDao().countRecentItems())
+            assertTrue(ClipboardMediaStorage.exists(application, recentImg.storageName!!))
+
+            // Re-open -> Confirm -> deletes all 3 recent rows & media; permanent items stay untouched; toast shown
+            ShadowToast.reset()
+            composeTestRule.onNodeWithTag("clipboard_recent_menu").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("clipboard_recent_clear_all").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("clipboard_recent_clear_confirm").performClick()
+
+            composeTestRule.waitUntil(5000) {
+                ShadowLooper.idleMainLooper()
+                runBlocking { db.clipboardDao().countRecentItems() == 0 } &&
+                    ShadowToast.getTextOfLatestToast() != null
+            }
+
+            assertNull(db.clipboardDao().getItemById(recentText1.id))
+            assertNull(db.clipboardDao().getItemById(recentText2.id))
+            assertNull(db.clipboardDao().getItemById(recentImg.id))
+            assertFalse(ClipboardMediaStorage.exists(application, recentImg.storageName!!))
+
+            assertNotNull(db.clipboardDao().getItemById(permText.id))
+            assertNotNull(db.clipboardDao().getItemById(permImg.id))
+            assertTrue(ClipboardMediaStorage.exists(application, permImg.storageName!!))
+            assertEquals("\u20683\u2069 مورد کپی اخیر حذف شد", ShadowToast.getTextOfLatestToast())
+        } finally {
+            ClipboardMediaStorage.setTestKeyProviderForTesting(null)
+            ClipboardMediaStorage.getMediaDirectory(application).deleteRecursively()
+            tempDir.deleteRecursively()
+        }
     }
 }

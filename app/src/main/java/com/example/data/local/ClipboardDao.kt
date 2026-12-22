@@ -111,6 +111,25 @@ interface ClipboardDao {
     )
     suspend fun getOutOfLimitRecentStorageNames(maxCount: Int): List<String>
 
+    @Query(
+        "SELECT storageName FROM clipboard_items " +
+            "WHERE isRecent = 1 " +
+            "AND (LOWER(mimeType) LIKE 'image/%' AND storageName IS NOT NULL AND TRIM(storageName) != '') " +
+            "AND id NOT IN (" +
+            "SELECT id FROM clipboard_items " +
+            "WHERE isRecent = 1 " +
+            "AND (LOWER(mimeType) LIKE 'image/%' AND storageName IS NOT NULL AND TRIM(storageName) != '') " +
+            "ORDER BY updatedAt DESC, createdAt DESC, id DESC LIMIT :maxCount" +
+            ")"
+    )
+    suspend fun getOutOfLimitRecentImageStorageNames(maxCount: Int): List<String>
+
+    @Query(
+        "SELECT storageName FROM clipboard_items " +
+            "WHERE isRecent = 1 AND storageName IS NOT NULL AND TRIM(storageName) != ''"
+    )
+    suspend fun getAllRecentStorageNames(): List<String>
+
     @Query("SELECT * FROM clipboard_items WHERE isRecent = 1 AND contentHash = :contentHash ORDER BY updatedAt DESC, createdAt DESC, id DESC LIMIT 1")
     suspend fun findRecentByHash(contentHash: String): ClipboardItem?
 
@@ -119,6 +138,20 @@ interface ClipboardDao {
 
     @Query("SELECT COUNT(*) FROM clipboard_items WHERE isRecent = 1")
     suspend fun countRecentItems(): Int
+
+    @Query(
+        "SELECT COUNT(*) FROM clipboard_items " +
+            "WHERE isRecent = 1 " +
+            "AND NOT (LOWER(mimeType) LIKE 'image/%' AND storageName IS NOT NULL AND TRIM(storageName) != '')"
+    )
+    suspend fun countRecentTextItems(): Int
+
+    @Query(
+        "SELECT COUNT(*) FROM clipboard_items " +
+            "WHERE isRecent = 1 " +
+            "AND (LOWER(mimeType) LIKE 'image/%' AND storageName IS NOT NULL AND TRIM(storageName) != '')"
+    )
+    suspend fun countRecentImageItems(): Int
 
     @Query("SELECT COUNT(*) FROM clipboard_items WHERE isRecent = 0 AND groupId = :groupId")
     suspend fun countPermanentItemsByGroup(groupId: String): Int
@@ -155,6 +188,32 @@ interface ClipboardDao {
             ")"
     )
     suspend fun trimRecentItemsToLimit(maxCount: Int): Int
+
+    @Query(
+        "DELETE FROM clipboard_items " +
+            "WHERE isRecent = 1 " +
+            "AND NOT (LOWER(mimeType) LIKE 'image/%' AND storageName IS NOT NULL AND TRIM(storageName) != '') " +
+            "AND id NOT IN (" +
+            "SELECT id FROM clipboard_items " +
+            "WHERE isRecent = 1 " +
+            "AND NOT (LOWER(mimeType) LIKE 'image/%' AND storageName IS NOT NULL AND TRIM(storageName) != '') " +
+            "ORDER BY updatedAt DESC, createdAt DESC, id DESC LIMIT :maxCount" +
+            ")"
+    )
+    suspend fun trimRecentTextItemsToLimit(maxCount: Int): Int
+
+    @Query(
+        "DELETE FROM clipboard_items " +
+            "WHERE isRecent = 1 " +
+            "AND (LOWER(mimeType) LIKE 'image/%' AND storageName IS NOT NULL AND TRIM(storageName) != '') " +
+            "AND id NOT IN (" +
+            "SELECT id FROM clipboard_items " +
+            "WHERE isRecent = 1 " +
+            "AND (LOWER(mimeType) LIKE 'image/%' AND storageName IS NOT NULL AND TRIM(storageName) != '') " +
+            "ORDER BY updatedAt DESC, createdAt DESC, id DESC LIMIT :maxCount" +
+            ")"
+    )
+    suspend fun trimRecentImageItemsToLimit(maxCount: Int): Int
 
     @Query("DELETE FROM clipboard_items WHERE isRecent = 1")
     suspend fun clearRecentItems(): Int

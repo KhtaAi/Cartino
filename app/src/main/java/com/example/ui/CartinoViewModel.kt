@@ -724,6 +724,12 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
     )
     val clipboardRecentMaxCount: StateFlow<Int> = _clipboardRecentMaxCount.asStateFlow()
 
+    private val _clipboardRecentImageMaxCount = MutableStateFlow(
+        ClipboardVaultManager.getRecentImageMaxCount(application)
+            .coerceIn(CLIPBOARD_RECENT_MIN_CAP, CLIPBOARD_RECENT_MAX_CAP)
+    )
+    val clipboardRecentImageMaxCount: StateFlow<Int> = _clipboardRecentImageMaxCount.asStateFlow()
+
     private val _clipboardRecentTtlHours = MutableStateFlow(
         ClipboardVaultManager.getRecentTtlHours(application).let { stored ->
             if (stored in ALLOWED_CLIPBOARD_TTL_HOURS) {
@@ -943,6 +949,12 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
         val validCount = maxCount.coerceIn(CLIPBOARD_RECENT_MIN_CAP, CLIPBOARD_RECENT_MAX_CAP)
         _clipboardRecentMaxCount.value = validCount
         ClipboardVaultManager.setRecentMaxCount(getApplication(), validCount)
+    }
+
+    fun setClipboardRecentImageMaxCount(maxCount: Int) {
+        val validCount = maxCount.coerceIn(CLIPBOARD_RECENT_MIN_CAP, CLIPBOARD_RECENT_MAX_CAP)
+        _clipboardRecentImageMaxCount.value = validCount
+        ClipboardVaultManager.setRecentImageMaxCount(getApplication(), validCount)
     }
 
     fun setClipboardRecentTtlHours(ttlHours: Int) {
@@ -4359,6 +4371,21 @@ class CartinoViewModel(application: Application) : AndroidViewModel(application)
                 withContext(Dispatchers.Main) { onSuccess() }
             } catch (e: Throwable) {
                 val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در حذف آیتم کلیپ‌بورد"
+                withContext(Dispatchers.Main) { onError(msg) }
+            }
+        }
+    }
+
+    fun clearAllRecentClipboardItems(
+        onSuccess: (Int) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val deletedCount = ClipboardVaultManager.clearAllRecent(getApplication<Application>())
+                withContext(Dispatchers.Main) { onSuccess(deletedCount) }
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "خطا در حذف همه کپی‌های اخیر"
                 withContext(Dispatchers.Main) { onError(msg) }
             }
         }
