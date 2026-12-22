@@ -187,6 +187,10 @@ class ClipboardScreenshotWatchTest {
                 ) {
                     callback.onDiagnosticEvent(code, exceptionClass, authority, mimeSource)
                 }
+
+                override fun onTraceEvent(line: String?) {
+                    callback.onTraceEvent(line)
+                }
             }
             val field = ClipboardMonitorUserService::class.java.getDeclaredField("callback")
             field.isAccessible = true
@@ -374,6 +378,7 @@ class ClipboardScreenshotWatchTest {
                     authority: String?,
                     mimeSource: String?
                 ) = Unit
+                override fun onTraceEvent(line: String?) = Unit
             }
         )
 
@@ -497,7 +502,7 @@ class ClipboardScreenshotWatchTest {
     }
 
     @Test
-    fun readOnOpenHooks_skippedWhenMonitorActiveAndReady_andWorkAsFallbackWhenDisabledOrUnavailable(): Unit = runBlocking {
+    fun readOnOpenHooks_alwaysReadWhenPrefEnabledEvenIfMonitorActive_andSkipWhenPrefDisabled(): Unit = runBlocking {
         val now = 1_000_000_000L
         val authority = "com.example.test.mediastore.fallback"
         val provider = Robolectric.buildContentProvider(FakeMediaStoreProvider::class.java)
@@ -508,7 +513,7 @@ class ClipboardScreenshotWatchTest {
         val imgUri = Uri.parse("content://$authority/clip/fallback.png")
         provider.clipEntries[imgUri.toString()] = imgFile to null
 
-        // Insert expired recent row to prove TTL sweep still runs when read-on-open is skipped
+        // Insert expired recent row to prove TTL sweep still runs
         val expiredId = "expired-row"
         db.clipboardDao().insertItem(
             ClipboardItem(
@@ -521,40 +526,39 @@ class ClipboardScreenshotWatchTest {
             )
         )
 
-        // Part A: Monitor enabled + Shizuku ready -> read-on-open skipped, TTL sweep runs
+        // Part A: Pref ON + Monitor enabled + Shizuku ready -> D1: still reads text and image (TTL sweep also runs)
         installFakeShizukuBackend(ready = true)
         ClipboardMonitorService.setMonitorEnabled(application, true)
         ClipboardVaultManager.setReadSystemClipboardOnOpenEnabled(application, true)
 
-        systemClipboard.setPrimaryClip(ClipData.newPlainText("txt", "skip-when-active"))
+        systemClipboard.setPrimaryClip(ClipData.newPlainText("txt", "read-even-when-active"))
         ClipboardVaultManager.onAppResumedUnlocked(application, nowMillis = now).join()
-        assertEquals(0, db.clipboardDao().countRecentItems())
 
         systemClipboard.setPrimaryClip(ClipData(ClipDescription("img", arrayOf("image/png")), ClipData.Item(imgUri)))
-        ClipboardVaultManager.onAppResumedUnlockedForImage(application, nowMillis = now).join()
-        assertEquals(0, db.clipboardDao().countRecentItems())
+        ClipboardVaultManager.onAppResumedUnlockedForImage(application, nowMillis = now + 1000L).join()
 
-        // Part B: Monitor disabled -> fallback works for text and image
-        ClipboardMonitorService.setMonitorEnabled(application, false)
-        systemClipboard.setPrimaryClip(ClipData.newPlainText("txt", "record-when-disabled"))
-        ClipboardVaultManager.onAppResumedUnlocked(application, nowMillis = now + 1000L).join()
+        val recentsWhenActive = ClipboardVaultManager.observeRecentItems(application).first()
+        assertEquals(2, recentsWhenActive.size)
+        assertTrue(recentsWhenActive.any { !it.isImage && it.content == "read-even-when-active" })
+        assertTrue(recentsWhenActive.any { it.isImage })
 
+        // Re-reading the exact same text and image should not create duplicates
+        systemClipboard.setPrimaryClip(ClipData.newPlainText("txt", "read-even-when-active"))
+        ClipboardVaultManager.onAppResumedUnlocked(application, nowMillis = now + 2000L).join()
         systemClipboard.setPrimaryClip(ClipData(ClipDescription("img", arrayOf("image/png")), ClipData.Item(imgUri)))
-        ClipboardVaultManager.onAppResumedUnlockedForImage(application, nowMillis = now + 2000L).join()
+        ClipboardVaultManager.onAppResumedUnlockedForImage(application, nowMillis = now + 3000L).join()
+        assertEquals(2, db.clipboardDao().countRecentItems())
 
-        val recentsAfterFallback = ClipboardVaultManager.observeRecentItems(application).first()
-        assertEquals(2, recentsAfterFallback.size)
-        assertTrue(recentsAfterFallback.any { !it.isImage && it.content == "record-when-disabled" })
-        assertTrue(recentsAfterFallback.any { it.isImage })
+        // Part B: Pref OFF -> skips reading system clipboard for both text and image
+        ClipboardVaultManager.setReadSystemClipboardOnOpenEnabled(application, false)
+        systemClipboard.setPrimaryClip(ClipData.newPlainText("txt", "skip-when-pref-off"))
+        ClipboardVaultManager.onAppResumedUnlocked(application, nowMillis = now + 4000L).join()
+        systemClipboard.setPrimaryClip(ClipData(ClipDescription("img", arrayOf("image/png")), ClipData.Item(imgUri)))
+        ClipboardVaultManager.onAppResumedUnlockedForImage(application, nowMillis = now + 5000L).join()
 
-        // Part C: Monitor enabled but Shizuku NOT ready -> fallback works again
-        installFakeShizukuBackend(ready = false)
-        ClipboardMonitorService.setMonitorEnabled(application, true)
-        systemClipboard.setPrimaryClip(ClipData.newPlainText("txt", "record-when-shizuku-down"))
-        ClipboardVaultManager.onAppResumedUnlocked(application, nowMillis = now + 3000L).join()
-
-        val recentsAfterUnavailable = ClipboardVaultManager.observeRecentItems(application).first()
-        assertTrue(recentsAfterUnavailable.any { it.content == "record-when-shizuku-down" })
+        val recentsAfterPrefOff = ClipboardVaultManager.observeRecentItems(application).first()
+        assertEquals(2, recentsAfterPrefOff.size)
+        assertFalse(recentsAfterPrefOff.any { it.content == "skip-when-pref-off" })
     }
 
     @Test

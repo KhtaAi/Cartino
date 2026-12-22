@@ -595,10 +595,7 @@ object ClipboardVaultManager {
     }
 
     private fun shouldReadSystemClipboardOnOpen(context: Context): Boolean {
-        if (!isReadSystemClipboardOnOpenEnabled(context)) return false
-        val monitorActiveAndReady = ClipboardMonitorService.isMonitorEnabled(context) &&
-            ShizukuHelper.isFullyReady(context)
-        return !monitorActiveAndReady
+        return isReadSystemClipboardOnOpenEnabled(context)
     }
 
     fun onAppResumedUnlocked(

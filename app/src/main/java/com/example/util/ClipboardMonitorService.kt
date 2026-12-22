@@ -200,6 +200,8 @@ class ClipboardMonitorService : Service() {
     internal var imageRejectedEventCount: Int = 0
         private set
 
+    private var imageCallbackEventCount: Int = 0
+
     @VisibleForTesting
     internal var onImageReceivedPreHookForTesting: (() -> Unit)? = null
 
@@ -232,6 +234,7 @@ class ClipboardMonitorService : Service() {
             SYNC_LOG_TAG,
             "رد تصویر کلیپ‌بورد: دلیل=$persianReason، code=$reasonCode، exc=$exceptionClass، authority=none، mimeSource=ipc، شمارنده=$imageRejectedEventCount"
         )
+        ClipboardMonitorTrace.record("app.img.reject #$imageRejectedEventCount code=$reasonCode exc=$exceptionClass")
     }
 
     private val monitorCallback = object : IClipboardMonitorCallback.Stub() {
@@ -245,6 +248,7 @@ class ClipboardMonitorService : Service() {
                 clipChangedEventCount++
                 // Diagnostic log only; strictly never log clipboard text content.
                 SyncLogger.log(SYNC_LOG_TAG, "تغییر کلیپ‌بورد دریافت شد (شمارنده=$clipChangedEventCount)")
+                ClipboardMonitorTrace.record("app.text #$clipChangedEventCount")
                 Log.d(TAG, "Clipboard event forwarded to vault (count=$clipChangedEventCount)")
                 ClipboardVaultManager.recordCopyAsync(
                     context = this@ClipboardMonitorService,
@@ -267,6 +271,11 @@ class ClipboardMonitorService : Service() {
         ) {
             var pfdOwnedByAsync = false
             try {
+                imageCallbackEventCount++
+                val recvSeq = imageCallbackEventCount
+                val safeRecvMime = sanitizeDiagnosticToken(mimeType?.replace('/', '_'))
+                val safeRecvSrc = sanitizeDiagnosticToken(sourcePackage)
+                ClipboardMonitorTrace.record("app.img.recv #$recvSeq mime=$safeRecvMime sizeHint=$sizeBytes src=$safeRecvSrc")
                 if (pfd == null) {
                     logImageRejection(
                         persianReason = "نبود_توصیفگر_فایل",
@@ -346,6 +355,7 @@ class ClipboardMonitorService : Service() {
                                 SYNC_LOG_TAG,
                                 "ثبت تصویر کلیپ‌بورد: sha256=$shortSha…، sizeBytes=${imported.sizeBytes}، mimeType=$resolvedMime، شمارنده=$imageReceivedEventCount"
                             )
+                            ClipboardMonitorTrace.record("app.img.import ok #$imageReceivedEventCount bytes=${imported.sizeBytes} mime=$resolvedMime sha=$shortSha")
                             Log.d(TAG, "Clipboard image recorded (count=$imageReceivedEventCount, bytes=${imported.sizeBytes})")
                         } else {
                             runCatching { ClipboardMediaStorage.delete(this@ClipboardMonitorService, imported.storageName) }
@@ -402,8 +412,17 @@ class ClipboardMonitorService : Service() {
                     SYNC_LOG_TAG,
                     "تشخیص رد تصویر کلیپ‌بورد: code=$safeCode، exc=$safeExc، authority=$safeAuthority، mimeSource=$safeMimeSource"
                 )
+                ClipboardMonitorTrace.record("app.diag code=$safeCode exc=$safeExc auth=$safeAuthority mimeSrc=$safeMimeSource")
             } catch (t: Throwable) {
                 Log.w(TAG, "Diagnostic event callback error isolated (${t.javaClass.simpleName})")
+            }
+        }
+
+        override fun onTraceEvent(line: String?) {
+            try {
+                ClipboardMonitorTrace.record(line)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Trace event callback error isolated (${t.javaClass.simpleName})")
             }
         }
     }
@@ -623,6 +642,7 @@ class ClipboardMonitorService : Service() {
             }
 
             override fun onChange(selfChange: Boolean, uri: Uri?) {
+                ClipboardMonitorTrace.record("app.obs fired hasUri=${uri != null}")
                 triggerScreenshotScan()
             }
         }
@@ -667,12 +687,16 @@ class ClipboardMonitorService : Service() {
                     val currentBridge = activeBridge ?: break
                     val scanStartedMillis = clockMillisForTesting?.invoke() ?: System.currentTimeMillis()
                     val sinceMillis = getLastScreenshotScanMillis(this@ClipboardMonitorService, scanStartedMillis)
+                    ClipboardMonitorTrace.record("app.scan start sinceMs=$sinceMillis")
                     val scannedCount = runCatching { currentBridge.scanScreenshots(sinceMillis) }.getOrDefault(-1)
+                    ClipboardMonitorTrace.record("app.scan done sinceMs=$sinceMillis returned=$scannedCount")
                     if (scannedCount >= 0) {
+                        val nextSinceMillis = maxOf(sinceMillis, scanStartedMillis)
                         setLastScreenshotScanMillis(
                             this@ClipboardMonitorService,
-                            maxOf(sinceMillis, scanStartedMillis)
+                            nextSinceMillis
                         )
+                        ClipboardMonitorTrace.record("app.scan advance newSinceMs=$nextSinceMillis")
                         if (scannedCount > 0) {
                             SyncLogger.log(
                                 SYNC_LOG_TAG,

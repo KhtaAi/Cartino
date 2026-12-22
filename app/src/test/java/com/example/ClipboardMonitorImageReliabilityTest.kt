@@ -273,6 +273,7 @@ class ClipboardMonitorImageReliabilityTest {
                     authority: String?,
                     mimeSource: String?
                 ) = Unit
+                override fun onTraceEvent(line: String?) = Unit
             }
         )
 
@@ -346,6 +347,7 @@ class ClipboardMonitorImageReliabilityTest {
                     authority: String?,
                     mimeSource: String?
                 ) = Unit
+                override fun onTraceEvent(line: String?) = Unit
             }
         )
 
@@ -411,6 +413,7 @@ class ClipboardMonitorImageReliabilityTest {
                     authority: String?,
                     mimeSource: String?
                 ) = Unit
+                override fun onTraceEvent(line: String?) = Unit
             }
         )
 
@@ -541,6 +544,7 @@ class ClipboardMonitorImageReliabilityTest {
                     authority: String?,
                     mimeSource: String?
                 ) = Unit
+                override fun onTraceEvent(line: String?) = Unit
             }
         )
 
@@ -612,6 +616,7 @@ class ClipboardMonitorImageReliabilityTest {
                     authority: String?,
                     mimeSource: String?
                 ) = Unit
+                override fun onTraceEvent(line: String?) = Unit
             }
         )
 
@@ -696,6 +701,7 @@ class ClipboardMonitorImageReliabilityTest {
                 authority: String?,
                 mimeSource: String?
             ) = Unit
+            override fun onTraceEvent(line: String?) = Unit
         }
 
         // Initial startMonitoring must perform compensatory read for the existing image clip
@@ -761,6 +767,7 @@ class ClipboardMonitorImageReliabilityTest {
                     authority: String?,
                     mimeSource: String?
                 ) = Unit
+                override fun onTraceEvent(line: String?) = Unit
             }
         )
 
@@ -889,6 +896,7 @@ class ClipboardMonitorImageReliabilityTest {
                 authority: String?,
                 mimeSource: String?
             ) = Unit
+            override fun onTraceEvent(line: String?) = Unit
         }
 
         // Part A: resolverFactoryForTesting seam asserts callingPackage == com.android.shell
@@ -995,6 +1003,7 @@ class ClipboardMonitorImageReliabilityTest {
                 authority: String?,
                 mimeSource: String?
             ) = Unit
+            override fun onTraceEvent(line: String?) = Unit
         }
 
         // Event path
@@ -1090,6 +1099,8 @@ class ClipboardMonitorImageReliabilityTest {
                         "code=$code, exc=$exceptionClass, authority=$authority, mimeSource=$mimeSource"
                     )
                 }
+
+                override fun onTraceEvent(line: String?) = Unit
             }
         )
 
@@ -1162,6 +1173,8 @@ class ClipboardMonitorImageReliabilityTest {
                         "code=$code, exc=$exceptionClass, authority=$authority, mimeSource=$mimeSource"
                     )
                 }
+
+                override fun onTraceEvent(line: String?) = Unit
             }
         )
 

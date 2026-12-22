@@ -120,7 +120,7 @@ class ClipboardSettingsTest {
         composeTestRule.onNodeWithTag("clipboard_settings_record_switch").performScrollTo().assertIsOn()
         composeTestRule.onNodeWithTag("clipboard_settings_read_on_open_switch").performScrollTo().assertIsOn()
         composeTestRule.onNodeWithText(
-            "فقط وقتی رصد پیوسته خاموش یا Shizuku ناآماده است، آخرین متن یا تصویر کپی‌شده هنگام باز شدن اپ و پس از احراز هویت ثبت می‌شود."
+            "همیشه هنگام باز شدن اپ و پس از احراز هویت، آخرین متن یا تصویر کپی‌شده خوانده می‌شود؛ حذف تکراری جلوی ثبت مجدد را می‌گیرد."
         ).performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("clipboard_settings_cap_input").performScrollTo().assertTextContains("25")
         composeTestRule.onNodeWithTag("clipboard_settings_ttl_24h").performScrollTo().assertIsSelected()

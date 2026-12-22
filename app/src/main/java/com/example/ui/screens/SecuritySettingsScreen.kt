@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -119,6 +121,7 @@ import com.example.ui.components.TaskTimePickerDialog
 import com.example.ui.components.rememberClipboardBackupController
 import com.example.ui.theme.VazirmatnFontFamily
 import com.example.util.ClipboardMonitorService
+import com.example.util.ClipboardMonitorTrace
 import com.example.util.ClipboardVaultManager
 import com.example.util.ReminderReliabilityHelper
 import com.example.util.SecurityManager
@@ -862,7 +865,7 @@ fun SecuritySettingsScreen(
                         fontSize = 13.sp
                     )
                     Text(
-                        text = "فقط وقتی رصد پیوسته خاموش یا Shizuku ناآماده است، آخرین متن یا تصویر کپی‌شده هنگام باز شدن اپ و پس از احراز هویت ثبت می‌شود.",
+                        text = "همیشه هنگام باز شدن اپ و پس از احراز هویت، آخرین متن یا تصویر کپی‌شده خوانده می‌شود؛ حذف تکراری جلوی ثبت مجدد را می‌گیرد.",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1085,6 +1088,40 @@ fun SecuritySettingsScreen(
                             .testTag("clipboard_monitor_battery_help")
                     ) {
                         Text("راهنمای باتری", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val report = ClipboardMonitorTrace.dump()
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("clipboard_monitor_trace", report))
+                            Toast.makeText(
+                                context,
+                                if (report.isEmpty()) "گزارش تشخیصی خالی است و در کلیپ‌بورد کپی شد" else "گزارش تشخیصی ضبط تصویر کپی شد",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("clipboard_monitor_trace_copy")
+                    ) {
+                        Text("کپی گزارش تشخیصی ضبط تصویر", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            ClipboardMonitorTrace.clear()
+                            Toast.makeText(
+                                context,
+                                "گزارش تشخیصی پاک شد",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("clipboard_monitor_trace_clear")
+                    ) {
+                        Text("پاک کردن گزارش", fontSize = 12.sp)
                     }
                 }
             }

@@ -46,6 +46,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
     private var lastEmittedText: String? = null
     private var lastEmittedImageKey: String? = null
     private var isListenerRegistered: Boolean = false
+    private var clipEventSeq: Int = 0
 
     // Direct shell-UID IClipboard binder reflection state
     private var systemIClipboard: Any? = null
@@ -81,6 +82,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
             this.callback = callback
             if (isListenerRegistered && isAttachedListenerAliveLocked()) {
                 Log.d(TAG, "UserService clipboard listener already active; refreshing callback")
+                emitTraceLocked("us.listen already_active uid=${Process.myUid()}")
                 shouldCompensatoryRead = true
             } else {
                 if (isListenerRegistered) {
@@ -95,6 +97,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                 } else {
                     shouldCompensatoryRead = false
                     Log.w(TAG, "UserService could not attach clipboard listener")
+                    emitTraceLocked("us.listen attach_failed uid=${Process.myUid()}")
                 }
             }
         }
@@ -156,10 +159,11 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
         try {
             val (clipData, sourcePkg) = readCurrentPrimaryClip()
             if (clipData != null && clipData.itemCount > 0) {
-                dispatchClipData(clipData, sourcePkg)
+                dispatchClipData(clipData, sourcePkg, traceOrigin = "comp")
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Compensatory clipboard read failed (${t.javaClass.simpleName})")
+            emitTrace("us.comp fail exc=${t.javaClass.simpleName}")
         }
     }
 
@@ -235,9 +239,10 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
         try {
             val clipData = readPrimaryClipFromSystemIClipboard()
             val sourcePkg = readPrimaryClipSourceFromSystemIClipboard()
-            dispatchClipData(clipData, sourcePkg)
+            dispatchClipData(clipData, sourcePkg, traceOrigin = "event")
         } catch (t: Throwable) {
             Log.w(TAG, "System IClipboard dispatch error (${t.javaClass.simpleName})")
+            emitTrace("us.event fail exc=${t.javaClass.simpleName}")
         }
     }
 
@@ -301,6 +306,29 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
         }
     }
 
+    private fun emitTrace(line: String) {
+        val targetCallback = synchronized(stateLock) { callback } ?: return
+        runCatching { targetCallback.onTraceEvent(line) }
+    }
+
+    private fun emitTraceLocked(line: String) {
+        val targetCallback = callback ?: return
+        runCatching { targetCallback.onTraceEvent(line) }
+    }
+
+    private fun summarizeMimeTypes(clipData: ClipData): String {
+        val description = clipData.description ?: return ""
+        val count = description.mimeTypeCount.coerceAtMost(8)
+        return buildList {
+            for (i in 0 until count) {
+                val raw = description.getMimeType(i)?.trim()?.lowercase().orEmpty()
+                if (raw.isNotEmpty() && raw.all { it.isLetterOrDigit() || it == '/' || it == '+' || it == '-' || it == '.' || it == '*' }) {
+                    add(raw)
+                }
+            }
+        }.joinToString(",")
+    }
+
     private fun logImageRejection(
         reasonCode: String,
         exceptionClass: String = "none",
@@ -338,6 +366,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                 sourceAuthority = baseUri.authority,
                 mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_NONE
             )
+            emitTrace("us.scan fail exc=NullResolver sinceMs=$sinceMillis")
             return 0
         }
 
@@ -357,6 +386,8 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
         val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} ASC"
         val maxBytes = maxImageBytesForTesting
 
+        var rawRows = 0
+        var matchedRows = 0
         var emittedCount = 0
         try {
             resolver.query(baseUri, projection, selection, selectionArgs, sortOrder)?.use { cursor ->
@@ -372,6 +403,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                 val dataIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
 
                 while (cursor.moveToNext()) {
+                    rawRows++
                     synchronized(stateLock) {
                         if (callback !== targetCallback) return emittedCount
                     }
@@ -382,6 +414,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                     val dataPath = if (dataIdx >= 0 && !cursor.isNull(dataIdx)) cursor.getString(dataIdx) else null
                     val displayName = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else null
                     if (!isScreenshotMediaRow(relPath, dataPath, displayName)) continue
+                    matchedRows++
 
                     if (idIdx < 0 || cursor.isNull(idIdx)) continue
                     val rowId = cursor.getLong(idIdx)
@@ -437,6 +470,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                             SCREENSHOT_SOURCE_PACKAGE
                         )
                         emittedCount++
+                        emitTrace("us.scan_open ok auth=${sanitizeAuthority(itemUri.authority)} statBytes=$statSize mimeSrc=$mimeSource")
                     } catch (e: DeadObjectException) {
                         Log.w(TAG, "Screenshot callback binder dead (${e.javaClass.simpleName}); stopping UserService listener")
                         stopMonitoring()
@@ -448,6 +482,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                             sourceAuthority = itemUri.authority,
                             mimeSource = mimeSource
                         )
+                        emitTrace("us.scan_open fail exc=${e.javaClass.simpleName} auth=${sanitizeAuthority(itemUri.authority)} mimeSrc=$mimeSource")
                     } catch (e: FileNotFoundException) {
                         logImageRejection(
                             reasonCode = REASON_OPEN_IO,
@@ -455,6 +490,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                             sourceAuthority = itemUri.authority,
                             mimeSource = mimeSource
                         )
+                        emitTrace("us.scan_open fail exc=${e.javaClass.simpleName} auth=${sanitizeAuthority(itemUri.authority)} mimeSrc=$mimeSource")
                     } catch (e: IOException) {
                         logImageRejection(
                             reasonCode = REASON_OPEN_IO,
@@ -462,6 +498,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                             sourceAuthority = itemUri.authority,
                             mimeSource = mimeSource
                         )
+                        emitTrace("us.scan_open fail exc=${e.javaClass.simpleName} auth=${sanitizeAuthority(itemUri.authority)} mimeSrc=$mimeSource")
                     } catch (t: Throwable) {
                         logImageRejection(
                             reasonCode = REASON_IMPORT_FAIL,
@@ -469,6 +506,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                             sourceAuthority = itemUri.authority,
                             mimeSource = mimeSource
                         )
+                        emitTrace("us.scan_open fail exc=${t.javaClass.simpleName.ifBlank { "Throwable" }} auth=${sanitizeAuthority(itemUri.authority)} mimeSrc=$mimeSource")
                     } finally {
                         runCatching { pfd?.close() }
                     }
@@ -495,6 +533,8 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                 sourceAuthority = baseUri.authority,
                 mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_NONE
             )
+        } finally {
+            emitTrace("us.scan done sinceMs=$sinceMillis sinceSec=$sinceSeconds rows=$rawRows matched=$matchedRows emitted=$emittedCount")
         }
         return emittedCount
     }
@@ -551,12 +591,19 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
     }
 
     @VisibleForTesting
-    internal fun dispatchClipData(clipData: ClipData?, sourcePackageOverride: String? = null) {
+    internal fun dispatchClipData(
+        clipData: ClipData?,
+        sourcePackageOverride: String? = null,
+        traceOrigin: String = "direct"
+    ) {
         if (clipData == null || clipData.itemCount <= 0) return
 
         val targetCallback: IClipboardMonitorCallback
+        val eventSeq: Int
         synchronized(stateLock) {
             targetCallback = callback ?: return
+            clipEventSeq++
+            eventSeq = clipEventSeq
         }
 
         val imageItemIndex = ClipboardMonitorPolicy.chooseImageItemIndex(clipData)
@@ -566,6 +613,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
             null
         }
         val uri = candidateItem?.uri
+        val mimesSummary = summarizeMimeTypes(clipData)
         if (uri != null) {
             val resolver = resolveEffectiveContentResolver()
             val mimeResolution = ClipboardMonitorPolicy.resolveImageOrClipMimeTypeWithSource(
@@ -575,6 +623,9 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                 resolver?.getType(targetUri)
             }
             val resolvedMime = mimeResolution.mimeType
+            emitTrace(
+                "us.clip #$eventSeq origin=$traceOrigin items=${clipData.itemCount} mimes=[$mimesSummary] chosen=$imageItemIndex hasUri=true auth=${sanitizeAuthority(uri.authority)} mimeSrc=${mimeResolution.source}"
+            )
 
             if (ClipboardMonitorPolicy.isSupportedImageMime(resolvedMime)) {
                 val sourcePackage = sourcePackageOverride
@@ -602,18 +653,23 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                 )
                 return
             }
-        } else if (
-            ClipboardMonitorPolicy.isSupportedImageMime(
-                ClipboardMonitorPolicy.extractMimeTypeFromDescription(clipData)
-            ) && ClipboardMonitorPolicy.extractPlainText(clipData) == null
-        ) {
-            logImageRejection(
-                reasonCode = REASON_NO_IMAGE_ITEM,
-                exceptionClass = "none",
-                sourceAuthority = null,
-                mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_DESCRIPTION
+        } else {
+            emitTrace(
+                "us.clip #$eventSeq origin=$traceOrigin items=${clipData.itemCount} mimes=[$mimesSummary] chosen=$imageItemIndex hasUri=false auth=none mimeSrc=none"
             )
-            return
+            if (
+                ClipboardMonitorPolicy.isSupportedImageMime(
+                    ClipboardMonitorPolicy.extractMimeTypeFromDescription(clipData)
+                ) && ClipboardMonitorPolicy.extractPlainText(clipData) == null
+            ) {
+                logImageRejection(
+                    reasonCode = REASON_NO_IMAGE_ITEM,
+                    exceptionClass = "none",
+                    sourceAuthority = null,
+                    mimeSource = ClipboardMonitorPolicy.MIME_SOURCE_DESCRIPTION
+                )
+                return
+            }
         }
 
         val textToEmit: String
@@ -657,6 +713,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                 sourceAuthority = uri.authority,
                 mimeSource = mimeSource
             )
+            emitTrace("us.open fail attempt=0 exc=NullResolver auth=${sanitizeAuthority(uri.authority)} mimeSrc=$mimeSource")
             return
         }
         val maxBytes = maxImageBytesForTesting
@@ -680,6 +737,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                 sourceAuthority = uri.authority,
                 mimeSource = mimeSource
             )
+            emitTrace("us.open skip code=oversize reportedBytes=$reportedSizeBytes auth=${sanitizeAuthority(uri.authority)} mimeSrc=$mimeSource")
             return
         }
 
@@ -725,8 +783,10 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                             sourceAuthority = uri.authority,
                             mimeSource = mimeSource
                         )
+                        emitTrace("us.open skip code=oversize statBytes=$statSize auth=${sanitizeAuthority(uri.authority)} mimeSrc=$mimeSource")
                         return
                     }
+                    emitTrace("us.open ok attempt=${attempt + 1} auth=${sanitizeAuthority(uri.authority)} statBytes=$statSize reportedBytes=$reportedSizeBytes mimeSrc=$mimeSource")
                     val transferSizeBytes = if (reportedSizeBytes >= 0L) reportedSizeBytes else -1L
                     try {
                         targetCallback.onClipboardImageReceived(
@@ -747,6 +807,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                             TAG,
                             "Image callback binder dead (${e.javaClass.simpleName}); stopping UserService listener"
                         )
+                        emitTrace("us.open cb_dead exc=${e.javaClass.simpleName}")
                         stopMonitoring()
                         return
                     } catch (t: Throwable) {
@@ -756,6 +817,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                             sourceAuthority = uri.authority,
                             mimeSource = mimeSource
                         )
+                        emitTrace("us.open cb_fail exc=${t.javaClass.simpleName.ifBlank { "Throwable" }} auth=${sanitizeAuthority(uri.authority)}")
                         return
                     }
                 }
@@ -784,6 +846,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
             }
 
             if (shouldRetry) {
+                emitTrace("us.open fail attempt=${attempt + 1}/$maxAttempts code=$failureReasonCode exc=$failureExceptionClass auth=${sanitizeAuthority(uri.authority)} mimeSrc=$mimeSource")
                 if (attempt < delays.size) {
                     retryAttemptCount++
                     val delayMs = delays[attempt]
@@ -814,11 +877,17 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
             val serviceManagerClass = Class.forName("android.os.ServiceManager")
             val getServiceMethod = serviceManagerClass.getMethod("getService", String::class.java)
             val clipboardBinder = getServiceMethod.invoke(null, Context.CLIPBOARD_SERVICE) as? IBinder
-                ?: return false
+                ?: run {
+                    emitTraceLocked("us.listen sys_unavail reason=no_binder uid=${Process.myUid()}")
+                    return false
+                }
 
             val stubClass = Class.forName("android.content.IClipboard\$Stub")
             val asInterfaceMethod = stubClass.getMethod("asInterface", IBinder::class.java)
-            val iClipboard = asInterfaceMethod.invoke(null, clipboardBinder) ?: return false
+            val iClipboard = asInterfaceMethod.invoke(null, clipboardBinder) ?: run {
+                emitTraceLocked("us.listen sys_unavail reason=no_interface uid=${Process.myUid()}")
+                return false
+            }
 
             val listenerInterface = Class.forName("android.content.IOnPrimaryClipChangedListener")
             var proxyRef: Any? = null
@@ -867,7 +936,10 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
                 iClipboard.javaClass,
                 "addPrimaryClipChangedListener",
                 listenerInterface
-            ) ?: return false
+            ) ?: run {
+                emitTraceLocked("us.listen sys_unavail reason=no_method uid=${Process.myUid()}")
+                return false
+            }
 
             val args = buildMethodArgs(
                 parameterTypes = addMethod.parameterTypes,
@@ -880,6 +952,7 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
 
             val deathRecipient = IBinder.DeathRecipient {
                 Log.w(TAG, "System IClipboard binder died; re-attaching listener")
+                emitTrace("us.listen binder_died reattach")
                 reattachListenerAfterSystemDeath()
             }
             runCatching { clipboardBinder.linkToDeath(deathRecipient, 0) }
@@ -890,9 +963,12 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
             systemListenerProxy = proxy
             systemCallingPackage = callingPkg
             systemUserId = userId
+            val sig = addMethod.parameterTypes.joinToString(",") { it.simpleName }
+            emitTraceLocked("us.listen ok method=${addMethod.name}($sig) callingPkg=$callingPkg uid=${Process.myUid()} userId=$userId")
             true
         } catch (e: Throwable) {
             Log.d(TAG, "Direct IClipboard attach unavailable (${e.javaClass.simpleName}); checking fallback")
+            emitTraceLocked("us.listen sys_fail exc=${e.javaClass.simpleName} uid=${Process.myUid()}")
             systemIClipboard = null
             systemClipboardBinder = null
             systemDeathRecipient = null
@@ -983,16 +1059,19 @@ class ClipboardMonitorUserService : IClipboardMonitor.Stub {
             val listener = ClipboardManager.OnPrimaryClipChangedListener {
                 try {
                     val clip = runCatching { manager.primaryClip }.getOrNull()
-                    dispatchClipData(clip)
+                    dispatchClipData(clip, traceOrigin = "fallback")
                 } catch (t: Throwable) {
                     Log.w(TAG, "Fallback listener dispatch error (${t.javaClass.simpleName})")
+                    emitTrace("us.fallback fail exc=${t.javaClass.simpleName}")
                 }
             }
             manager.addPrimaryClipChangedListener(listener)
             fallbackClipboardManager = manager
             fallbackListener = listener
+            emitTraceLocked("us.listen fallback_ok callingPkg=$SHELL_PACKAGE_NAME uid=${Process.myUid()}")
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            emitTraceLocked("us.listen fallback_fail exc=${t.javaClass.simpleName} uid=${Process.myUid()}")
             fallbackClipboardManager = null
             fallbackListener = null
             false

@@ -330,6 +330,7 @@ class ClipboardMonitorBridgeTest {
                 authority: String?,
                 mimeSource: String?
             ) = Unit
+            override fun onTraceEvent(line: String?) = Unit
         }
         val callbackField = ClipboardMonitorUserService::class.java.getDeclaredField("callback")
         callbackField.isAccessible = true

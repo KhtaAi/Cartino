@@ -270,6 +270,7 @@ class ClipboardMonitorImageBridgeTest {
                     authority: String?,
                     mimeSource: String?
                 ) = Unit
+                override fun onTraceEvent(line: String?) = Unit
             }
         )
 
@@ -331,6 +332,7 @@ class ClipboardMonitorImageBridgeTest {
                     authority: String?,
                     mimeSource: String?
                 ) = Unit
+                override fun onTraceEvent(line: String?) = Unit
             }
         )
 
@@ -378,6 +380,7 @@ class ClipboardMonitorImageBridgeTest {
                     authority: String?,
                     mimeSource: String?
                 ) = Unit
+                override fun onTraceEvent(line: String?) = Unit
             }
         )
 
